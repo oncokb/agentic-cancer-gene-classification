@@ -1949,13 +1949,19 @@ def _parse_pub_year(pub_date_el: Optional[ET.Element]) -> Optional[int]:
 
 async def _efetch(
     pmids: List[str], client: httpx.AsyncClient, *, filter_retracted: bool = True,
-    use_cache: bool = True,
+    use_cache: bool = True, strict: bool = False,
 ) -> List[LiteratureRecord]:
-    """Fetch and cache chunks of at most 200 PMIDs, preserving input order."""
+    """Fetch and cache chunks of at most 200 PMIDs, preserving input order.
+
+    strict=True (assessment mode) raises NCBIResponseError on a malformed
+    response instead of treating it as "no articles", and never trusts a
+    cached empty chunk (it may be a lenient caller's malformed response).
+    """
     records = []
     for start in range(0, len(pmids), 200):
         records.extend(await _efetch_chunk(
             pmids[start:start + 200], client, filter_retracted=filter_retracted, use_cache=use_cache,
+            strict=strict,
         ))
     by_pmid = {record.pmid: record for record in records}
     return [by_pmid[pmid] for pmid in pmids if pmid in by_pmid]
@@ -1967,6 +1973,7 @@ async def _efetch_chunk(
     *,
     filter_retracted: bool = True,
     use_cache: bool = True,
+    strict: bool = False,
 ) -> List[LiteratureRecord]:
     """Fetch abstracts for a list of PMIDs, including journal and publication type metadata."""
     if not pmids:
@@ -2029,13 +2036,17 @@ async def _efetch_chunk(
                         "pubmed_comment_pmids": comment_pmids,
                     })
         except ET.ParseError as exc:
-            if not use_cache:
+            if not use_cache or strict:
                 raise NCBIResponseError("Invalid PubMed article response") from exc
             logger.warning("XML parse error in efetch: %s", exc)
         return records
 
     cache_key = f"pubmed:efetch:v2:{','.join(sorted(pmids))}"
     records = await cached_call(cache_key, _fetch) if use_cache else await _fetch()
+    if strict and use_cache and not records:
+        # Only well-formed responses are trusted from the shared cache; an empty
+        # cached chunk is re-verified live (raises if PubMed is still malformed).
+        records = await _fetch()
     parsed_records = [LiteratureRecord(**r) for r in records]
     return _filter_retracted_records(parsed_records) if filter_retracted else parsed_records
 
