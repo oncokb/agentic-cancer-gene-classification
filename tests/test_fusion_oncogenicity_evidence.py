@@ -23,6 +23,7 @@ from src.pipeline.fusion_oncogenicity import RUBRIC_POINTS, RUBRIC_VERSION
 from tests.test_fusion_evidence_api import _FakeRunStore
 
 RB1_PMID = "33827698"
+RB1_PMID_2 = "34000001"
 TUMOR = "Choroid plexus carcinoma"
 
 # ZNF708::RB1 (pediatric choroid plexus carcinoma, GRCh37) as the fusion-annotation
@@ -230,12 +231,15 @@ async def test_failed_evidence_lookup_defaults_to_scored_with_warning(monkeypatc
     assert (result.total_points, result.classification) == (2, "VUS")
     assert result.criteria[0].inputs["model_outcome"] == "partner_multiple_publications"
     assert result.criteria[0].rationale.startswith("Forced to unknown")
-    assert any("Criteria 1, 2, 3, 6 were set to unknown" in warning for warning in result.warnings)
+    warning = next(w for w in result.warnings if "criteria were limited" in w)
+    assert all(f"{n} (" in warning for n in (1, 2, 3, 6)) and "→ unknown" in warning
     assert fake_redis.keys_with_prefix("fusion_gfo:") == []  # built on a failed lookup: not cached
 
 
 async def test_failed_pair_lookup_keeps_confirmed_partner_findings(monkeypatch, fake_redis):
-    harness = Harness(monkeypatch)
+    output = slide_tool_output()
+    output["criterion_1"]["pmids"] = [RB1_PMID, RB1_PMID_2]  # two supplied RB1 fusion publications
+    harness = Harness(monkeypatch, tool_output=output, partner_pmids={"ZNF708": [], "RB1": [RB1_PMID, RB1_PMID_2]})
 
     result = await gfo.classify_fusion_oncogenicity(
         _parsed(), TUMOR, _evidence(retrieval_status="failed")
@@ -244,7 +248,7 @@ async def test_failed_pair_lookup_keeps_confirmed_partner_findings(monkeypatch, 
     prompt = harness.llm_calls[0]["user"]
     assert "## Failed evidence lookups" in prompt
     assert "Scenario 1: fusion precedent was confirmed by RB1 fusion-partner precedent" in prompt
-    # C1 cites RB1's supplied precedent PMID, so it stands; C2/C3/C6 cite nothing.
+    # C1 cites two supplied RB1 fusion publications, so "multiple" stands; C2/C3/C6 cite nothing.
     assert [c.outcome for c in result.criteria[:4]] == ["partner_multiple_publications", "unknown", "unknown", "one"]
     assert [c.points for c in result.criteria] == [1, 0, 0, 1, 1, 0, 0, 0]
     assert result.total_points == 3
@@ -509,7 +513,7 @@ def test_allowlist_only_contains_complete_rendered_identifiers():
     }
     annotation = {**copy.deepcopy(ZNF708_RB1_ANNOTATION), "knowledge": knowledge}
     partners = {"ZNF708": _partner("ZNF708"), "RB1": _partner("RB1", [RB1_PMID])}
-    civic = gfo.civic_entries(knowledge, ["ZNF708", "RB1"])
+    civic = gfo.civic_entries(knowledge, "ZNF708", "RB1")
     decision = gfo.detect_scenario(_evidence(), partners, civic)
 
     prompt, allowed = gfo.build_prompt(_parsed(), TUMOR, annotation, _evidence(), partners, decision, civic)
@@ -771,7 +775,7 @@ def test_coordinates_are_not_redacted_as_citations():
 
 # B3': strict PubMed validation at both ESearch and EFetch layers.
 
-def _ncbi(monkeypatch, *, efetch_text, esearch_ids=(RB1_PMID,), esearch_error=False):
+def _ncbi(monkeypatch, *, efetch_text, esearch_ids=(RB1_PMID,), esearch_error=False, esearch_count=None):
     from src.pipeline import literature
 
     calls = {"esearch": 0, "efetch": 0}
@@ -788,7 +792,8 @@ def _ncbi(monkeypatch, *, efetch_text, esearch_ids=(RB1_PMID,), esearch_error=Fa
             calls["esearch"] += 1
             if esearch_error:
                 return Response({"esearchresult": {"ERROR": "Search Backend failed"}})
-            return Response({"esearchresult": {"idlist": list(esearch_ids)}})
+            count = len(esearch_ids) if esearch_count is None else esearch_count
+            return Response({"esearchresult": {"count": str(count), "retstart": "0", "idlist": list(esearch_ids)}})
         calls["efetch"] += 1
         return Response(text=efetch_text)
 
@@ -915,13 +920,16 @@ async def test_confirmed_pair_with_failed_partner_lookups_is_rendered_as_confirm
     assert "ZNF708 fusion-partner precedent (lookup failed)" in prompt
     assert result.scenario == "scored"
     assert not any("Scenario detection was ambiguous" in w for w in result.warnings)
-    assert result.criteria[0].outcome == "partner_multiple_publications"  # cites the supplied pair PMID
+    # C1 cites one supplied pair record: "multiple publications" is not supported, so it is
+    # downgraded to the strongest supported tier at or below the claim.
+    assert result.criteria[0].outcome == "partner_case_report_or_database"
 
 
 # B4'(b): only specific supplied records support a precedent-dependent outcome.
 @pytest.mark.parametrize(
     ("cited", "outcome", "points"),
-    [("civic:1", "unknown", 0), ("civic:2", "both", 2), (None, "unknown", 0)],
+    # civic:2 describes only RB1's junction exon, so 'both' is downgraded to 'one'.
+    [("civic:1", "unknown", 0), ("civic:2", "one", 1), (None, "unknown", 0)],
     ids=["unrelated-entry", "partner-entry", "uncited-database-statement"],
 )
 async def test_gate_requires_supplied_records_for_this_pair(monkeypatch, fake_redis, cited, outcome, points):
@@ -991,3 +999,191 @@ def test_successful_incoming_literature_applies_to_all_stored_breakpoint_rows(or
     assert len(merged) == 3
     assert all(item["pmids"] == [RB1_PMID] for item in merged)
     assert sorted(item["oncogenicity"]["unscored_reason"] for item in merged) == ["new 3", "new 4", "new 5"]
+
+
+# --- Round 3 -------------------------------------------------------------------
+
+
+# B3''(a): a strict search page must hold every ID its count implies.
+@pytest.mark.parametrize(
+    ("count", "ids", "max_results", "ok"),
+    [(0, [], 20, True), (1, ["1"], 20, True), (50, [str(i) for i in range(20)], 20, True),
+     (1, [], 20, False), (25, [str(i) for i in range(19)], 20, False), ("n/a", [], 20, False)],
+)
+def test_esearch_page_validation(count, ids, max_results, ok):
+    from src.pipeline import literature
+
+    result = {"count": str(count), "retstart": "0", "idlist": ids}
+    if ok:
+        literature._check_esearch_page(result, max_results)
+    else:
+        with pytest.raises(literature.NCBIResponseError):
+            literature._check_esearch_page(result, max_results)
+
+
+async def test_truncated_esearch_page_is_not_cached_and_is_retried(monkeypatch, fake_redis):
+    calls = _ncbi(monkeypatch, efetch_text=RB1_ARTICLE_XML, esearch_ids=(), esearch_count=1)
+    harness = Harness(monkeypatch, real_partner_lookup=True)
+
+    first = await gfo.classify_fusion_oncogenicity(_parsed(), TUMOR, _evidence())
+    searches = calls["esearch"]
+    second = await gfo.classify_fusion_oncogenicity(_parsed(), TUMOR, _evidence())
+
+    assert searches > 0 and calls["esearch"] == 2 * searches
+    assert "RB1 fusion-partner precedent (lookup failed)" in harness.llm_calls[0]["user"]
+    assert first == second
+    for prefix in ("fusion_gfo:", "fusion_partner_evidence:", "pubmed:esearch", "pubmed:efetch"):
+        assert fake_redis.keys_with_prefix(prefix) == [], prefix
+
+
+# B3''(b): every requested PMID must come back, before abstract/retraction filtering.
+async def test_efetch_missing_requested_pmid_is_not_cached_and_is_retried(monkeypatch, fake_redis):
+    calls = _ncbi(monkeypatch, efetch_text='<?xml version="1.0"?><PubmedArticleSet/>')
+    harness = Harness(monkeypatch, real_partner_lookup=True)
+
+    first = await gfo.classify_fusion_oncogenicity(_parsed(), TUMOR, _evidence())
+    fetches = calls["efetch"]
+    second = await gfo.classify_fusion_oncogenicity(_parsed(), TUMOR, _evidence())
+
+    assert fetches > 0 and calls["efetch"] == 2 * fetches
+    assert "RB1 fusion-partner precedent (lookup failed)" in harness.llm_calls[0]["user"]
+    assert "No fusion precedent retrieved" not in harness.llm_calls[0]["user"]
+    assert first == second
+    for prefix in ("fusion_gfo:", "fusion_partner_evidence:", "pubmed:efetch"):
+        assert fake_redis.keys_with_prefix(prefix) == [], prefix
+    # Only the complete, validated search pages are cached; they are not negative evidence.
+    assert all(key.startswith("pubmed:esearch:strict:") for key in fake_redis.keys_with_prefix("pubmed:esearch"))
+
+
+async def test_efetch_coverage_counts_articles_without_abstracts(monkeypatch, fake_redis):
+    from src.pipeline import literature
+
+    no_abstract = RB1_ARTICLE_XML.replace(
+        "<Abstract><AbstractText>We describe an in-frame ZNF708-RB1 fusion with RB1 rearrangement.</AbstractText></Abstract>", ""
+    )
+    _ncbi(monkeypatch, efetch_text=no_abstract)
+    # Returned but filtered out for lacking an abstract: covered, so a real (cacheable) result.
+    records = await literature._efetch([RB1_PMID], object(), strict=True)
+    assert records == []
+    assert fake_redis.keys_with_prefix("pubmed:efetch:strict:v2:")
+
+
+# B4'': CIViC counts as fusion precedent only when it describes a fusion.
+SNV_KNOWLEDGE = {
+    "sources": ["CIViC MP 9"],
+    "evidence": [{"id": 5, "variant": "RB1 R661W", "description": "RB1 R661W missense SNV in retinoblastoma"}],
+}
+
+
+async def test_snv_only_civic_entry_with_empty_pubmed_stays_qualitative(monkeypatch, fake_redis):
+    annotation = {**copy.deepcopy(ZNF708_RB1_ANNOTATION), "knowledge": SNV_KNOWLEDGE}
+    output = slide_tool_output()
+    output["qualitative_assessment"] = {"partner_roles": "RB1 is a tumor suppressor."}
+    harness = Harness(monkeypatch, tool_output=output, annotation=annotation, partner_pmids={})
+
+    result = await gfo.classify_fusion_oncogenicity(_parsed(), TUMOR, _evidence())
+
+    prompt = harness.llm_calls[0]["user"]
+    assert "Entry civic:5 (not fusion precedent):" in prompt
+    assert "Scenario 2" in prompt
+    assert result.scenario == "qualitative" and result.total_points is None
+
+
+async def test_citing_snv_entry_after_lookup_failure_does_not_support_c3(monkeypatch, fake_redis):
+    annotation = {**copy.deepcopy(ZNF708_RB1_ANNOTATION), "knowledge": SNV_KNOWLEDGE}
+    output = slide_tool_output()
+    statement = {"text": "CIViC describes RB1 exon 20.", "source_type": "database", "civic_entries": ["civic:5"]}
+    output["criterion_3"] = _criterion("both", "Both junction exons are described.", [statement])
+    Harness(monkeypatch, tool_output=output, annotation=annotation, partner_pmids={}, failing_partners={"ZNF708"})
+
+    result = await gfo.classify_fusion_oncogenicity(_parsed(), TUMOR, _evidence())
+
+    c3 = result.criteria[2]
+    assert c3.outcome == "unknown" and c3.points == 0
+    assert c3.evidence_sources[0].civic_entries == ["civic:5"]  # supplied, but not fusion precedent
+    assert any("3 (both → unknown)" in w for w in result.warnings)
+
+
+async def test_single_partner_junction_evidence_downgrades_both_to_one(monkeypatch, fake_redis):
+    card = EvidenceCard(pmid=RB1_PMID, title="RB1 fusions", abstract="An RB1 fusion with its junction at exon 17.")
+    rb1 = FusionPartnerEvidenceResult(gene="RB1", has_precedent=True, retrieved_count=1, pmids=[RB1_PMID],
+                                      evidence_cards=[card])
+    output = slide_tool_output()
+    output["criterion_3"] = _criterion("both", "Both junction exons are described.", pmids=[RB1_PMID])
+    Harness(monkeypatch, tool_output=output, partner_results={"RB1": rb1}, failing_partners={"ZNF708"})
+
+    result = await gfo.classify_fusion_oncogenicity(_parsed(), TUMOR, _evidence())
+
+    c3 = result.criteria[2]
+    assert (c3.outcome, c3.points) == ("one", 1)
+    assert c3.inputs["model_outcome"] == "both"
+    assert c3.rationale.startswith("Downgraded to one")
+    assert any("3 (both → one)" in w for w in result.warnings)
+
+
+async def test_service_civic_entries_inherit_the_pair_fusion_profile(monkeypatch, fake_redis):
+    entry = {"id": 3, "type": "Predictive", "level": "C", "disease": "Choroid plexus carcinoma", "therapies": []}
+    knowledge = {"sources": ["CIViC MP 12"], "evidence": [entry], "diseases": ["Choroid plexus carcinoma"]}
+    annotation = {**copy.deepcopy(ZNF708_RB1_ANNOTATION), "knowledge": knowledge}
+    harness = Harness(monkeypatch, annotation=annotation, partner_pmids={})
+
+    result = await gfo.classify_fusion_oncogenicity(_parsed(), TUMOR, _evidence())
+
+    prompt = harness.llm_calls[0]["user"]
+    assert "Entry civic:3 (fusion precedent; molecular profile: ZNF708::RB1 Fusion):" in prompt
+    assert "confirmed by 1 CIViC fusion entry involving a partner" in prompt
+    assert result.scenario == "scored"
+    # Without the service's pair-profile source, a bare entry cannot be attributed.
+    assert gfo.civic_entries({"evidence": [entry]}, "ZNF708", "RB1") == []
+
+
+def test_civic_entry_text_decides_fusion_precedent():
+    knowledge = {"sources": ["CIViC MP 1"], "evidence": [
+        {"id": 1, "description": "ZNF708::RB1 fusion in choroid plexus carcinoma"},
+        {"id": 2, "description": "RB1 overexpression"},
+        {"id": 3, "description": "EGFR::SEPT14 fusion"},
+    ]}
+    entries = {entry.entry_id: entry for entry in gfo.civic_entries(knowledge, "ZNF708", "RB1")}
+    assert set(entries) == {"civic:1", "civic:2"}
+    assert entries["civic:1"].fusion and entries["civic:1"].partners == {"ZNF708", "RB1"}
+    assert not entries["civic:2"].fusion
+
+
+@pytest.mark.parametrize(
+    ("claimed", "text", "expected"),
+    [
+        ("both", "ZNF708::RB1 fusion", "both"),
+        ("both", "EWSR1::RB1 fusion", "one"),
+        ("one", "unrelated text about RB1", "unknown"),
+        ("neither", "RB1::ZNF708 fusion", "neither"),
+        ("neither", "ZNF708::RB1 fusion", "unknown"),
+    ],
+)
+def test_orientation_support_is_per_partner(claimed, text, expected):
+    record = gfo.SuppliedRecord("1", text, "fusion" in text, False, frozenset({"ZNF708", "RB1"}), True)
+    criterion = gfo.FusionOncogenicityCriterion(
+        number=2, code="orientation", label="x", outcome=claimed, points=RUBRIC_POINTS[2][claimed],
+        method="llm", rationale="x",
+    )
+    assert gfo._supported_outcome(criterion, [record], _parsed()) == expected
+
+
+@pytest.mark.parametrize(
+    ("claimed", "peer_reviewed", "expected"),
+    [
+        ("pair_multiple_publications", (True, True), "pair_multiple_publications"),
+        ("pair_multiple_publications", (True, False), "pair_case_report_or_database"),
+        ("partner_multiple_publications", (True,), "partner_case_report_or_database"),
+        ("partner_case_report_or_database", (), "unknown"),
+    ],
+)
+def test_c1_support_follows_cited_fusion_records(claimed, peer_reviewed, expected):
+    records = [
+        gfo.SuppliedRecord(str(i), "ZNF708::RB1 fusion", True, True, frozenset({"ZNF708", "RB1"}), reviewed)
+        for i, reviewed in enumerate(peer_reviewed)
+    ]
+    criterion = gfo.FusionOncogenicityCriterion(
+        number=1, code="precedent", label="x", outcome=claimed, points=RUBRIC_POINTS[1][claimed],
+        method="llm", rationale="x",
+    )
+    assert gfo._supported_outcome(criterion, records, _parsed()) == expected

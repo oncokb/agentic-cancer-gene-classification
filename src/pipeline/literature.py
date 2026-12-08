@@ -1856,6 +1856,39 @@ class NCBIResponseError(RuntimeError):
     """NCBI returned a response that cannot establish PMID validity."""
 
 
+def _check_esearch_page(result: dict, max_results: int) -> None:
+    """Strict ESearch: the idlist must hold every ID the reported count implies
+    for the requested page. count 0 with no IDs is a real empty result; a
+    positive count with fewer IDs is a truncated (transient) response."""
+    try:
+        count = int(result.get("count"))
+        retstart = int(result.get("retstart") or 0)
+    except (TypeError, ValueError) as exc:
+        raise NCBIResponseError("PubMed search response has no valid count") from exc
+    expected = max(0, min(count - retstart, max_results))
+    if count < 0 or len(result["idlist"]) < expected:
+        raise NCBIResponseError(
+            f"PubMed search reported {count} results but returned {len(result['idlist'])} of {expected} expected IDs"
+        )
+
+
+def _check_efetch_coverage(root: "ET.Element", pmids: List[str]) -> None:
+    """Strict EFetch: every requested PMID must come back as an article (before
+    any abstract or retraction filtering); unexplained gaps are transient."""
+    returned = set()
+    for article in [*root.findall(".//PubmedArticle"), *root.findall(".//PubmedBookArticle")]:
+        pmid_el = article.find("./MedlineCitation/PMID")
+        if pmid_el is None:
+            pmid_el = article.find(".//PMID")
+        if pmid_el is not None and pmid_el.text:
+            returned.add(pmid_el.text.strip())
+    missing = [pmid for pmid in pmids if pmid not in returned]
+    if missing:
+        raise NCBIResponseError(
+            f"PubMed article response omitted {len(missing)} of {len(pmids)} requested PMIDs"
+        )
+
+
 async def _esearch(
     query: str,
     max_results: int,
@@ -1891,6 +1924,8 @@ async def _esearch(
                 or any(not isinstance(pmid, str) for pmid in result["idlist"])
             ):
                 raise NCBIResponseError("Invalid PubMed existence response")
+            if strict:
+                _check_esearch_page(result, max_results)
         return payload.get("esearchresult", {}).get("idlist", [])
 
     if not use_cache:
@@ -2016,8 +2051,10 @@ async def _efetch_chunk(
         records: List[dict] = []
         try:
             root = ET.fromstring(resp.text)
-            if strict and (root.tag != "PubmedArticleSet" or root.find(".//ERROR") is not None):
-                raise NCBIResponseError("Invalid PubMed article response")
+            if strict:
+                if root.tag != "PubmedArticleSet" or root.find(".//ERROR") is not None:
+                    raise NCBIResponseError("Invalid PubMed article response")
+                _check_efetch_coverage(root, pmids)
             for article in root.findall(".//PubmedArticle"):
                 pmid_el = article.find(".//PMID")
                 pmid = pmid_el.text if pmid_el is not None else None
