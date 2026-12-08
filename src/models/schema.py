@@ -4,7 +4,17 @@ import re
 from datetime import date, datetime
 from typing import Any, Dict, List, Literal, Optional, Set
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, constr, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    SerializerFunctionWrapHandler,
+    constr,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 LocalBackend = Literal["claude-code", "codex", "antigravity"]
 AnnotationMode = Literal["full", "core"]
@@ -208,16 +218,24 @@ class FusionEvidenceResult(BaseModel):
     curation_version: Optional[int] = None
     curated_fields: List[str] = Field(default_factory=list)
     quality_flags: List["QualityFlag"] = Field(default_factory=list)
-    # Field-level omission keeps flag-off payloads byte-identical to the pre-GFO
-    # shape without hiding the model's named properties from the OpenAPI schema.
     oncogenicity: Optional["FusionOncogenicityClassification"] = Field(
         default=None,
-        exclude_if=lambda value: value is None,
         description=(
             "Experimental VICC GFO oncogenicity classification, present only when "
             "FUSION_GFO_SCORING_ENABLED is on. Omitted from the payload otherwise."
         ),
     )
+
+    # Keeps flag-off payloads byte-identical to the pre-GFO shape on every
+    # supported Pydantic (Field(exclude_if=...) needs 2.12+). Deliberately
+    # unannotated: a return annotation would replace the named model with a
+    # generic object in the serialization (OpenAPI) schema.
+    @model_serializer(mode="wrap")
+    def _omit_absent_oncogenicity(self, handler: SerializerFunctionWrapHandler):
+        data = handler(self)
+        if isinstance(data, dict) and "oncogenicity" in data and data["oncogenicity"] is None:
+            del data["oncogenicity"]
+        return data
 
 
 class FusionPartnerEvidenceRequest(BaseModel):
@@ -940,6 +958,10 @@ class FusionOncogenicityEvidence(BaseModel):
     text: str
     source_type: FusionOncogenicitySourceType
     pmids: list[str] = Field(default_factory=list)
+    civic_entries: list[str] = Field(
+        default_factory=list,
+        description="IDs (civic:<id>) of the supplied CIViC entries for this fusion's partners that the statement cites.",
+    )
 
 
 class FusionOncogenicityCriterion(BaseModel):

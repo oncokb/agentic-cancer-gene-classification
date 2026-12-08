@@ -8,7 +8,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # (src/pipeline/fusion_oncogenicity_evidence.py). Together with
 # fusion_oncogenicity.RUBRIC_VERSION it forms the classification cache key, so
 # bump it whenever the prompt or tool schema changes.
-FUSION_GFO_PROMPT_VERSION = "gfo-evidence-v2"
+FUSION_GFO_PROMPT_VERSION = "gfo-evidence-v3"
 
 
 class Settings(BaseSettings):

@@ -973,12 +973,15 @@ def _fusion_evidence_inputs(fusions: List[FusionInput], breakpoint_aware: bool =
 
 
 async def _retrieve_fusion_evidence_input(
-    item: FusionInput, semaphore: asyncio.Semaphore, force_refresh: bool = False,
+    item: FusionInput, semaphore: asyncio.Semaphore, force_refresh: bool = False, strict: bool = False,
 ) -> FusionEvidenceResult:
+    """strict (GFO scoring on) validates PubMed responses so an error body is a
+    failed search rather than a cached empty result; lenient calls are unchanged."""
     async with semaphore:
         try:
             return await retrieve_fusion_evidence(
                 item.fusion, tumor_type=item.tumor_type, force_refresh=force_refresh,
+                **({"strict": True} if strict else {}),
             )
         except Exception as exc:
             logger.exception("Fusion evidence retrieval failed for %s", item.fusion)
@@ -1019,9 +1022,9 @@ async def _attach_fusion_oncogenicity(
 async def _retrieve_fusion_evidence_job_item(
     item: FusionInput, semaphore: asyncio.Semaphore, force_refresh: bool = False,
 ) -> FusionEvidenceResult:
-    result = await _retrieve_fusion_evidence_input(item, semaphore, force_refresh=force_refresh)
     if not settings.fusion_gfo_scoring_enabled:
-        return result
+        return await _retrieve_fusion_evidence_input(item, semaphore, force_refresh=force_refresh)
+    result = await _retrieve_fusion_evidence_input(item, semaphore, force_refresh=force_refresh, strict=True)
     async with semaphore:
         return await _attach_fusion_oncogenicity(item, result, force_refresh=force_refresh)
 
@@ -1110,53 +1113,83 @@ def _fusion_evidence_identity(item: Dict[str, Any]) -> tuple:
     return (*_fusion_evidence_key(item), _breakpoint_identity(scored or {}))
 
 
-def _combine_fusion_evidence(existing: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[str, Any]:
-    """Merge literature and classification independently: a failed or partial
-    lookup keeps the existing successful literature, and an incoming item
-    without a classification (scoring off) keeps the existing one."""
-    keep_existing = _fusion_evidence_succeeded(existing) and not _fusion_evidence_succeeded(incoming)
-    merged = dict(existing if keep_existing else incoming)
-    oncogenicity = incoming.get("oncogenicity") or existing.get("oncogenicity")
+def _literature_fields(item: Dict[str, Any]) -> Dict[str, Any]:
+    return {key: value for key, value in item.items() if key != "oncogenicity"}
+
+
+def _with_classification(literature: Dict[str, Any], oncogenicity: Any) -> Dict[str, Any]:
+    merged = dict(literature)
     if oncogenicity is not None:
         merged["oncogenicity"] = oncogenicity
-    else:
-        merged.pop("oncogenicity", None)
     return merged
 
 
 def _merge_fusion_evidence(
     existing: List[Dict[str, Any]], incoming: List[Dict[str, Any]]
 ) -> List[Dict[str, Any]]:
-    """Merge matching items in place, keep every other item, then append
-    incoming items the run didn't already have.
+    """Merge a job's items onto a run's stored items.
 
-    Items match on pair, tumor type and classified breakpoints. A literature-only
-    incoming item (scoring off) refreshes the literature of every stored item
-    for its pair and tumor type, keeping their classifications. A stored item
-    with no classification is adopted by the first new classified input for its
-    pair and tumor type."""
+    Exact-pair literature is shared at pair + tumor-type scope: for each scope
+    the job touched, the incoming successful literature wins, else the stored
+    successful literature, else the incoming (failed or partial) result, and
+    that literature is applied to EVERY item in the scope. A failed or partial
+    lookup therefore never replaces stored evidence that succeeded, whatever
+    order the items arrive in.
+
+    Classifications stay keyed to their own input (pair, tumor type and the
+    breakpoints in scored_input). An incoming classification replaces the
+    matching stored one; an incoming item without one (scoring off) keeps the
+    stored classifications. A stored item without a classification is adopted
+    by the first new classified input in its scope. Other stored items are
+    left untouched, and unmatched incoming items are appended."""
+    incoming_by_scope: Dict[tuple, List[Dict[str, Any]]] = {}
+    for item in incoming:
+        incoming_by_scope.setdefault(_fusion_evidence_key(item), []).append(item)
+    existing_scopes = {_fusion_evidence_key(item) for item in existing}
+    shared: Dict[tuple, Dict[str, Any]] = {}
+
+    def shared_literature(scope: tuple) -> Dict[str, Any]:
+        if scope not in shared:
+            candidates = incoming_by_scope[scope]
+            # The last incoming item wins, matching the identity map below.
+            chosen = next((item for item in reversed(candidates) if _fusion_evidence_succeeded(item)), None)
+            if chosen is None:
+                chosen = next(
+                    (item for item in existing
+                     if _fusion_evidence_key(item) == scope and _fusion_evidence_succeeded(item)),
+                    candidates[-1],
+                )
+            shared[scope] = _literature_fields(chosen)
+        return shared[scope]
+
     replacements = {_fusion_evidence_identity(item): item for item in incoming}
     merged: List[Dict[str, Any]] = []
     used: set[tuple] = set()
     for item in existing:
-        key = _fusion_evidence_identity(item)
-        match = key if key in replacements else None
-        if match is None:
-            match = next(
-                (k for k, v in replacements.items() if k[:2] == key[:2] and v.get("oncogenicity") is None),
-                None,
-            )
-        if match is None and item.get("oncogenicity") is None:
-            match = next((k for k in replacements if k[:2] == key[:2] and k not in used), None)
-        if match is None:
+        scope = _fusion_evidence_key(item)
+        if scope not in incoming_by_scope:
             merged.append(item)
             continue
-        merged.append(_combine_fusion_evidence(item, replacements[match]))
-        used.add(match)
+        identity = _fusion_evidence_identity(item)
+        match = identity if identity in replacements else None
+        if match is None and item.get("oncogenicity") is None:
+            match = next(
+                (key for key, value in replacements.items()
+                 if key[:2] == scope and key not in used and value.get("oncogenicity") is not None),
+                None,
+            )
+        oncogenicity = item.get("oncogenicity")
+        if match is not None:
+            used.add(match)
+            oncogenicity = replacements[match].get("oncogenicity") or oncogenicity
+        merged.append(_with_classification(shared_literature(scope), oncogenicity))
     for key, item in replacements.items():
-        if key not in used:
-            merged.append(item)
-            used.add(key)
+        if key in used:
+            continue
+        if item.get("oncogenicity") is None and key[:2] in existing_scopes:
+            continue  # a literature-only refresh, already applied to the stored items
+        merged.append(_with_classification(shared_literature(key[:2]), item.get("oncogenicity")))
+        used.add(key)
     return merged
 
 

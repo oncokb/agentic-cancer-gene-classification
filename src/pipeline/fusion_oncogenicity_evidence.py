@@ -25,7 +25,7 @@ import asyncio
 import json
 import logging
 import re
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from typing import Any, Iterable, Mapping, Optional
 
 from src.config import FUSION_GFO_PROMPT_VERSION, settings
@@ -67,11 +67,25 @@ SCORED_INPUT_FIELDS = (
 _ABSTRACT_CHARS = 1200
 _KNOWLEDGE_CHARS = 4000
 _ANNOTATION_CHARS = 8000
+_CIVIC_ENTRY_CHARS = 1200
+_SAFE_ID = re.compile(r"[A-Za-z0-9_-]{1,32}")
 _UNSUPPORTED_CITATION = "[unsupported citation removed]"
 _KNOWLEDGE_PMID = re.compile(r"(?i)\b(?:pmid|pubmed(?:_id)?)\W{0,4}(\d{1,9})(?!\d)")
 _ID_LIST = r"\d{1,9}(?:\s*(?:,|;|and)\s*\d{1,9})*"
 _TAGGED_CITATION = re.compile(rf"(?i)\b(?:PMIDs?|PubMed(?:\s+IDs?)?)\s*[:#]?\s*({_ID_LIST})(?!\d)")
-_BRACKETED_CITATION = re.compile(r"[\[(]\s*(\d{7,9}(?:\s*[,;]\s*\d{7,9})*)\s*[\])]")
+_REF_LIST = r"\d{7,9}(?:\s*(?:,|;|and)\s*\d{7,9})*"
+# Bare numbers count as citations only in a citation context: a reference
+# keyword or a square-bracket citation list. Parenthesised numbers such as
+# genomic coordinates are left alone.
+_REFERENCE_CITATION = re.compile(rf"(?i)\b(?:refs?\.?|references?)\s*[:#]?\s*({_REF_LIST})(?!\d)")
+_BRACKETED_CITATION = re.compile(r"\[\s*(\d{7,9}(?:\s*[,;]\s*\d{7,9})*)\s*\]")
+_PUBMED_URL = re.compile(
+    r"(?i)\bhttps?://(?:www\.)?(?:pubmed\.ncbi\.nlm\.nih\.gov/|ncbi\.nlm\.nih\.gov/pubmed/)(\d{1,9})(?!\d)/?"
+)
+_PMC_URL = re.compile(
+    r"(?i)\bhttps?://(?:www\.)?(?:pmc\.ncbi\.nlm\.nih\.gov/articles/|ncbi\.nlm\.nih\.gov/pmc/articles/)"
+    r"(PMC\d+)/?"
+)
 _BOUNDARY_TAG = re.compile(r"(?i)</?\s*untrusted_evidence")
 
 SYSTEM_PROMPT = """\
@@ -128,6 +142,11 @@ def _evidence_items_schema() -> dict:
                 "text": {"type": "string"},
                 "source_type": {"type": "string", "enum": list(SOURCE_TYPES)},
                 "pmids": {"type": "array", "items": {"type": "string"}},
+                "civic_entries": {
+                    "type": "array",
+                    "description": "IDs of the supplied CIViC entries (e.g. civic:3) this statement relies on.",
+                    "items": {"type": "string"},
+                },
             },
         },
     }
@@ -234,10 +253,45 @@ def unscored(reason: str, warnings: Iterable[str] = ()) -> FusionOncogenicityCla
     return result.model_copy(update={"warnings": [*result.warnings, *warnings]})
 
 
-def _knowledge_has_content(knowledge: Any) -> bool:
+def _names_partner(text: str, genes: Iterable[str]) -> bool:
+    return any(
+        re.search(rf"(?<![A-Za-z0-9]){re.escape(gene)}(?![A-Za-z0-9])", text, re.IGNORECASE)
+        for gene in genes
+        if gene
+    )
+
+
+@dataclass(frozen=True)
+class CivicEntry:
+    """A CIViC evidence entry naming a partner, as rendered (and citable) in the prompt."""
+
+    entry_id: str
+    text: str
+    pmids: frozenset[str]
+
+
+def civic_entries(knowledge: Any, genes: Iterable[str]) -> list[CivicEntry]:
+    """CIViC evidence entries that name this fusion's partners, within the prompt
+    budget. Entries naming neither partner are not rendered and not citable."""
     if not isinstance(knowledge, Mapping):
-        return False
-    return any(knowledge.get(key) for key in ("oncogenic", "therapies", "evidence", "diseases"))
+        return []
+    genes = list(genes)
+    entries: list[CivicEntry] = []
+    budget = _KNOWLEDGE_CHARS
+    for index, entry in enumerate(knowledge.get("evidence") or [], start=1):
+        full = json.dumps(entry, default=str, sort_keys=True)
+        if not _names_partner(full, genes):
+            continue
+        if budget <= 0:
+            break
+        raw_id = str((entry.get("id") or entry.get("evidence_id") or "") if isinstance(entry, Mapping) else "")
+        entry_id = f"civic:{raw_id if _SAFE_ID.fullmatch(raw_id) else index}"
+        rendered = _truncate(full, min(_CIVIC_ENTRY_CHARS, budget))
+        budget -= len(rendered)
+        complete = len(rendered.rstrip("…"))
+        pmids = frozenset(m.group(1) for m in _KNOWLEDGE_PMID.finditer(full) if m.end() <= complete)
+        entries.append(CivicEntry(entry_id, rendered, pmids))
+    return entries
 
 
 def failed_lookups(
@@ -252,26 +306,42 @@ def failed_lookups(
     return gaps
 
 
+@dataclass(frozen=True)
+class ScenarioDecision:
+    scenario: FusionOncogenicityScenario
+    ambiguous: bool
+    confirmed: tuple[str, ...]
+    gaps: tuple[str, ...]
+    warnings: tuple[str, ...] = ()
+
+
 def detect_scenario(
     evidence: FusionEvidenceResult,
     partners: Mapping[str, Optional[FusionPartnerEvidenceResult]],
-    knowledge: Any,
-) -> tuple[FusionOncogenicityScenario, bool, list[str]]:
-    """Return (scenario, ambiguous, warnings).
-
-    Scored when any partner or the pair has confirmed fusion precedent;
-    qualitative only when every lookup succeeded and found none. Otherwise the
-    scenario is ambiguous, which defaults to scored with a warning."""
-    pair_found = evidence.retrieval_status == "ok" and bool(evidence.retrieved_count or evidence.evidence_cards)
-    partner_found = any(result is not None and result.has_precedent for result in partners.values())
-    if pair_found or partner_found or _knowledge_has_content(knowledge):
-        return "scored", False, []
-    if not failed_lookups(evidence, partners):
-        return "qualitative", False, []
-    return "scored", True, [
+    civic: list[CivicEntry],
+) -> ScenarioDecision:
+    """Scored when the pair, a partner or a CIViC entry naming a partner gives
+    confirmed fusion precedent; qualitative only when every lookup succeeded and
+    found none. Otherwise ambiguous, which defaults to scored with a warning."""
+    confirmed = []
+    if evidence.retrieval_status == "ok" and (evidence.retrieved_count or evidence.evidence_cards):
+        confirmed.append(f"exact-pair PubMed evidence ({evidence.retrieved_count} retained PMIDs)")
+    confirmed.extend(
+        f"{gene} fusion-partner precedent ({result.retrieved_count} PMIDs)"
+        for gene, result in partners.items()
+        if result is not None and result.has_precedent
+    )
+    if civic:
+        confirmed.append(f"{len(civic)} CIViC {'entry' if len(civic) == 1 else 'entries'} naming a partner")
+    gaps = tuple(failed_lookups(evidence, partners))
+    if confirmed:
+        return ScenarioDecision("scored", False, tuple(confirmed), gaps)
+    if not gaps:
+        return ScenarioDecision("qualitative", False, (), gaps)
+    return ScenarioDecision("scored", True, (), gaps, (
         "Scenario detection was ambiguous because an evidence lookup failed or was incomplete; "
-        "the fusion was scored with unknown criteria rather than assessed qualitatively."
-    ]
+        "the fusion was scored with unknown criteria rather than assessed qualitatively.",
+    ))
 
 
 def _untrusted(source: str, text: str) -> str:
@@ -341,8 +411,8 @@ def build_prompt(
     annotation: Mapping[str, Any],
     evidence: FusionEvidenceResult,
     partners: Mapping[str, Optional[FusionPartnerEvidenceResult]],
-    scenario: FusionOncogenicityScenario,
-    gaps: list[str],
+    decision: ScenarioDecision,
+    civic: list[CivicEntry],
 ) -> tuple[str, set[str]]:
     """Return the user prompt and the complete PMIDs it renders (the only citable ones)."""
     allowed: set[str] = set()
@@ -379,44 +449,63 @@ def build_prompt(
                 if pmid := _card_pmid(card):
                     allowed.add(pmid)
                 lines.append(_render_card(card, "pubmed"))
-    knowledge = annotation.get("knowledge")
-    lines.extend(["", "## CIViC knowledge (database source)"])
-    if _knowledge_has_content(knowledge):
-        full = json.dumps(knowledge, default=str)
-        rendered = _truncate(full, _KNOWLEDGE_CHARS)
-        # Only identifiers rendered in full are citable.
-        allowed.update(m.group(1) for m in _KNOWLEDGE_PMID.finditer(full) if m.end() <= len(rendered.rstrip("…")))
-        lines.append(_untrusted("civic", rendered))
+    lines.extend([
+        "",
+        "## CIViC evidence entries naming a partner (database source)",
+        "Cite an entry by its ID in civic_entries. Entries naming neither partner are omitted.",
+    ])
+    if civic:
+        for entry in civic:
+            allowed.update(entry.pmids)
+            lines.append(f"Entry {entry.entry_id}:")
+            lines.append(_untrusted("civic", entry.text))
     else:
         lines.append("None.")
     lines.append("")
-    if gaps:
+    if decision.gaps:
         lines.append("## Failed evidence lookups")
-        lines.extend(f"- {gap}" for gap in gaps)
+        lines.extend(f"- {gap}" for gap in decision.gaps)
         lines.append(
             "Evidence from these lookups is missing, not negative. Use unknown for any criterion "
             "that would depend on it unless the evidence above supports an outcome."
         )
         lines.append("")
-    if scenario == "qualitative":
+    if decision.scenario == "qualitative":
         lines.append("Neither partner has prior fusion precedent (Scenario 2): fill qualitative_assessment.")
-    elif gaps and not any(result is not None and result.has_precedent for result in partners.values()):
+    elif decision.ambiguous:
         lines.append(
-            "Scenario could not be confirmed: no precedent was found, but a lookup failed, so the "
-            "fusion is evaluated under Scenario 1 with unknown criteria where evidence is missing."
+            "Scenario could not be confirmed: the lookups that succeeded found no fusion precedent, "
+            "but at least one lookup failed. Evaluate under Scenario 1 and use unknown where "
+            "evidence is missing."
         )
     else:
-        lines.append("At least one partner has fusion precedent (Scenario 1): evaluate every criterion.")
+        lines.append(
+            "Scenario 1: fusion precedent was confirmed by " + "; ".join(decision.confirmed)
+            + ". Evaluate every criterion."
+        )
     return "\n".join(lines), allowed
 
 
 class _CitationFilter:
     """Keeps supplied PMIDs and drops or redacts every other citation."""
 
-    def __init__(self, allowed: set[str]) -> None:
+    def __init__(self, allowed: set[str], allowed_civic: Iterable[str] = ()) -> None:
         self.allowed = allowed
+        self.allowed_civic = set(allowed_civic)
         self.dropped: set[str] = set()
+        self.dropped_civic: set[str] = set()
         self.redacted = False
+
+    def civic(self, values: Any) -> list[str]:
+        """Keep only IDs of CIViC entries that were supplied for this fusion's partners."""
+        kept = []
+        for value in values if isinstance(values, list) else []:
+            entry_id = str(value).strip().lower()
+            if entry_id in self.allowed_civic:
+                kept.append(entry_id)
+            elif entry_id:
+                self.dropped_civic.add(entry_id)
+        return list(dict.fromkeys(kept))
 
     def pmids(self, values: Any) -> list[str]:
         kept = []
@@ -438,17 +527,35 @@ class _CitationFilter:
         good = [pmid for pmid in ids if pmid in self.allowed]
         return template.format(", ".join(good)) if good else _UNSUPPORTED_CITATION
 
+    def _replace_url(self, match: re.Match) -> str:
+        identifier = match.group(1)
+        if identifier in self.allowed:
+            return match.group(0)
+        self.dropped.add(identifier.upper())
+        self.redacted = True
+        return _UNSUPPORTED_CITATION
+
     def text(self, value: str) -> str:
+        # URLs first, so their IDs are judged as links rather than bare numbers.
+        value = _PUBMED_URL.sub(self._replace_url, value)
+        value = _PMC_URL.sub(self._replace_url, value)  # ACGC supplies PMIDs only, never PMC IDs
         value = _TAGGED_CITATION.sub(lambda m: self._replace(m, "PMID {}"), value)
-        return _BRACKETED_CITATION.sub(lambda m: self._replace(m, "({})"), value)
+        value = _REFERENCE_CITATION.sub(lambda m: self._replace(m, "ref {}"), value)
+        return _BRACKETED_CITATION.sub(lambda m: self._replace(m, "[{}]"), value)
 
     def warnings(self) -> list[str]:
-        if not self.dropped:
-            return []
-        message = "Dropped PMIDs the evidence did not supply: " + ", ".join(sorted(self.dropped)) + "."
-        if self.redacted:
-            message += " Unsupported citations were also removed from the model's text."
-        return [message]
+        messages = []
+        if self.dropped:
+            message = "Dropped PMIDs the evidence did not supply: " + ", ".join(sorted(self.dropped)) + "."
+            if self.redacted:
+                message += " Unsupported citations were also removed from the model's text."
+            messages.append(message)
+        if self.dropped_civic:
+            messages.append(
+                "Dropped CIViC entries not supplied for this fusion's partners: "
+                + ", ".join(sorted(self.dropped_civic)) + "."
+            )
+        return messages
 
 
 def incomplete_fields(tool_input: Mapping[str, Any], scenario: FusionOncogenicityScenario) -> list[str]:
@@ -503,6 +610,7 @@ def _criteria_from_tool(
                     text=citations.text(str(item["text"]).strip()),
                     source_type=source_type,
                     pmids=citations.pmids(item.get("pmids")),
+                    civic_entries=citations.civic(item.get("civic_entries")),
                 )
             )
         pmids = list(dict.fromkeys([*citations.pmids(raw.get("pmids")), *(p for s in sources for p in s.pmids)]))
@@ -526,19 +634,19 @@ def _criteria_from_tool(
 
 def _gate_precedent_criteria(
     criteria: list[FusionOncogenicityCriterion],
-    gaps: list[str],
-    knowledge_supplied: bool,
+    gaps: Iterable[str],
     warnings: list[str],
 ) -> list[FusionOncogenicityCriterion]:
     """With failed lookups, keep a precedent-dependent outcome only if it cites
-    supplied evidence (a PMID, or CIViC database evidence that was supplied)."""
+    specific supplied records: a supplied PMID or a supplied CIViC entry for
+    this fusion's partners. Uncited prose, including "database" statements, or
+    unrelated CIViC content does not count."""
+    gaps = list(gaps)
     if not gaps:
         return criteria
     gated, forced = [], []
     for criterion in criteria:
-        supported = bool(criterion.pmids) or (
-            knowledge_supplied and any(source.source_type == "database" for source in criterion.evidence_sources)
-        )
+        supported = bool(criterion.pmids) or any(source.civic_entries for source in criterion.evidence_sources)
         if criterion.number in PRECEDENT_CRITERIA and criterion.outcome != "unknown" and not supported:
             forced.append(criterion.number)
             criterion = criterion.model_copy(
@@ -627,11 +735,11 @@ async def _evaluate(
     genes = list(dict.fromkeys([parsed.five_gene, parsed.three_gene]))
     lookups = await asyncio.gather(*(_partner_precedent(gene, tumor_type) for gene in genes))
     partners = dict(zip(genes, lookups))
-    gaps = failed_lookups(evidence, partners)
-    knowledge = annotation.get("knowledge")
-
-    scenario, _ambiguous, warnings = detect_scenario(evidence, partners, knowledge)
-    prompt, allowed_pmids = build_prompt(parsed, tumor_type, annotation, evidence, partners, scenario, gaps)
+    civic = civic_entries(annotation.get("knowledge"), genes)
+    decision = detect_scenario(evidence, partners, civic)
+    scenario = decision.scenario
+    warnings = list(decision.warnings)
+    prompt, allowed_pmids = build_prompt(parsed, tumor_type, annotation, evidence, partners, decision, civic)
     try:
         tool_input = await complete_with_tool(
             model=settings.synthesis_model,
@@ -657,9 +765,9 @@ async def _evaluate(
             )
         )
 
-    citations = _CitationFilter(allowed_pmids)
+    citations = _CitationFilter(allowed_pmids, (entry.entry_id for entry in civic))
     criteria = _criteria_from_tool(tool_input, citations, tumor_type, warnings)
-    criteria = _gate_precedent_criteria(criteria, gaps, _knowledge_has_content(knowledge), warnings)
+    criteria = _gate_precedent_criteria(criteria, decision.gaps, warnings)
     priors = _prior_frames(tool_input, parsed, warnings)
     germline = tool_input["germline_or_normal_tissue"]
     qualitative = _qualitative_text(tool_input, citations)
@@ -678,7 +786,7 @@ async def _evaluate(
         unscored_reason=unscored_reason,
     )
     result = result.model_copy(update={"warnings": [*result.warnings, *warnings]})
-    if gaps:
+    if decision.gaps:
         raise _TransientOncogenicity(result)
     return result
 
