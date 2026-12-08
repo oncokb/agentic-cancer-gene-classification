@@ -115,6 +115,28 @@ def test_frame_match(observed, prior_frames, outcome, points):
             assert f"{partner}: {', '.join(sorted(frames))}" in criterion.rationale
 
 
+def test_frameshift_truncating_prior_matches_out_of_frame():
+    result = evaluate_frame_match(
+        "out-of-frame", {"GENE3": {"frameshift-truncating", "out-of-frame"}}
+    )
+    assert (result.outcome, result.points) == ("yes", 1)
+    assert result.inputs["prior_frames_by_partner"] == {"GENE3": ["out-of-frame"]}
+
+
+@pytest.mark.parametrize(
+    ("observed", "priors", "error"),
+    [
+        ("invalid", {}, "Invalid observed frame status"),
+        (["in-frame"], {}, "Invalid observed frame status"),
+        ("in-frame", {"GENE3": {"in-frame", "invalid"}}, "Invalid prior frame status for GENE3"),
+        ("unknown", {"GENE3": {"unknown"}}, "Invalid prior frame status for GENE3"),
+    ],
+)
+def test_frame_match_rejects_invalid_values(observed, priors, error):
+    with pytest.raises(ValueError, match=error):
+        evaluate_frame_match(observed, priors)
+
+
 def test_frame_assembly_uses_frame_status_and_ignores_internal_stops():
     annotation = annotation_payload()
     result = assemble_classification(annotation, prior_frames_by_partner={"GENE3": {"in-frame"}})
@@ -191,6 +213,28 @@ def test_read_through_without_distance(strand, change, outcome):
     assert any("ambiguous" in warning for warning in result.warnings) == (outcome == "ambiguous")
 
 
+def test_read_through_requires_five_prime_transcript_end():
+    annotation = annotation_payload()
+    del annotation["resolved"]["five"]["structure"]["transcript_end_genomic"]
+    criterion = assemble_classification(annotation).criteria[6]
+    assert (criterion.outcome, criterion.points) == ("unknown", 0)
+    assert criterion.inputs["distance_bp"] is None
+    assert "transcript end is missing" in criterion.rationale
+
+
+@pytest.mark.parametrize(
+    ("five_chrom", "three_chrom", "normalized"),
+    [("chr12", "12", "12"), ("X", "ChRx", "X")],
+)
+def test_read_through_normalizes_chromosome_prefix(five_chrom, three_chrom, normalized):
+    annotation = annotation_payload(distance=150_000)
+    annotation["resolved"]["five"]["structure"]["chrom"] = five_chrom
+    annotation["resolved"]["three"]["structure"]["chrom"] = three_chrom
+    criterion = assemble_classification(annotation).criteria[6]
+    assert (criterion.outcome, criterion.points) == ("yes", -4)
+    assert criterion.inputs["chrom"] == normalized
+
+
 def test_read_through_continuity_at_cutoff():
     def points(distance):
         return assemble_classification(annotation_payload(distance=distance)).criteria[6].points
@@ -208,6 +252,8 @@ def test_read_through_uses_configured_cutoff_and_half_life(monkeypatch):
     assert (criterion.points, criterion.strict_points) == (-2, 0)
     assert criterion.inputs["cutoff_bp"] == 100_000
     assert criterion.inputs["half_life_bp"] == 50_000
+    assert "cutoff of 100,000 bp" in criterion.rationale
+    assert "half-life of 50,000 bp" in criterion.rationale
 
 
 @pytest.mark.parametrize(
@@ -218,14 +264,33 @@ def test_read_through_uses_configured_cutoff_and_half_life(monkeypatch):
     ],
 )
 def test_scenarios_without_a_score(scenario, metadata):
-    result = assemble_classification(annotation_payload(), scenario=scenario, **metadata)
+    precedent = reported_criterion(1, "pair_multiple_publications", "Two studies report the pair.")
+    result = assemble_classification(
+        annotation_payload(distance=400_000),
+        scenario=scenario,
+        pre_evaluated_criteria=[precedent],
+        prior_frames_by_partner={"GENE3": {"in-frame"}},
+        **metadata,
+    )
     assert result.scenario == scenario
     assert result.total_points is None
     assert result.classification is None
     assert "confidence" not in result.model_dump()
     assert result.rubric_version == RUBRIC_VERSION
+    assert [criterion.points for criterion in result.criteria] == [0] * 8
+    assert [c.inputs["informational_points"] for c in result.criteria] == [2, 0, 0, 0, 1, 0, -2, 0]
+    assert result.criteria[6].strict_points == 0
+    assert result.criteria[6].outcome == "yes"
+    assert precedent.points == 2
+    assert "informational_points" not in precedent.inputs
     for field, value in metadata.items():
         assert getattr(result, field) == value
+
+
+@pytest.mark.parametrize("assessment", [None, "", "   "])
+def test_qualitative_scenario_requires_an_assessment(assessment):
+    with pytest.raises(ValueError, match="requires a qualitative assessment"):
+        assemble_classification({}, scenario="qualitative", qualitative_assessment=assessment)
 
 
 def test_pre_evaluated_criteria_and_evidence_gaps():
@@ -266,7 +331,6 @@ def test_criterion_rejects_outcomes_from_another_criterion():
         )
 
 
-
 def reported_criterion(number, outcome, rationale):
     return FusionOncogenicityCriterion(
         number=number,
@@ -288,6 +352,16 @@ def test_precedent_uses_highest_applicable_tier(reverse):
     ]
     result = assemble_classification({}, pre_evaluated_criteria=reversed(tiers) if reverse else tiers)
     assert result.criteria[0] == tiers[-1]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_precedent_ties_follow_rubric_table_order(reverse):
+    tiers = [
+        reported_criterion(1, "pair_case_report_or_database", "The pair has a case report."),
+        reported_criterion(1, "partner_multiple_publications", "A partner has multiple publications."),
+    ]
+    result = assemble_classification({}, pre_evaluated_criteria=reversed(tiers) if reverse else tiers)
+    assert result.criteria[0] == tiers[0]
 
 
 def test_znf708_rb1_slide_example():

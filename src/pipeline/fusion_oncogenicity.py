@@ -13,7 +13,13 @@ from src.models.schema import (
 
 RUBRIC_VERSION = "vicc-gfo-draft-2026-12-04@fusion-annotation-7e65eb3"
 
-ReportedFrame = Literal["in-frame", "out-of-frame"]
+ReportedFrame = Literal["in-frame", "out-of-frame", "frameshift-truncating"]
+
+_NORMALIZED_FRAME = {
+    "in-frame": "in-frame",
+    "out-of-frame": "out-of-frame",
+    "frameshift-truncating": "out-of-frame",
+}
 
 RUBRIC_POINTS: dict[int, dict[str, float]] = {
     1: {
@@ -45,10 +51,6 @@ _CRITERIA = {
 
 _INTERNAL_STOPS_WARNING = "Criterion 5 ignores interface.internal_stops because the upstream value is unreliable."
 _REVERSED_ORDER_WARNING = "Criterion 7 is ambiguous because the 3′ partner is upstream of the 5′ partner."
-_READTHROUGH_RATIONALE = (
-    "The panel has no formal definition of adjacent. The 200 kb default cutoff is provisional "
-    "and arbitrary. The exponential decay beyond the cutoff is ACGC’s adjustment."
-)
 
 
 def _criterion(
@@ -86,16 +88,22 @@ def evaluate_frame_match(
     prior_frames_by_partner: dict[str, set[ReportedFrame]],
 ) -> FusionOncogenicityCriterion:
     """Compare the annotation's observed reading frame with reported partner frames."""
-    frame = "out-of-frame" if observed == "frameshift-truncating" else observed
+    if observed not in (None, "unknown", *_NORMALIZED_FRAME):
+        raise ValueError(f"Invalid observed frame status: {observed!r}")
+    frame = _NORMALIZED_FRAME.get(observed) if observed is not None else None
+    for partner, frames in prior_frames_by_partner.items():
+        for prior in frames:
+            if prior not in _NORMALIZED_FRAME:
+                raise ValueError(f"Invalid prior frame status for {partner}: {prior!r}")
     priors = {
-        partner: sorted(frames)
+        partner: sorted({_NORMALIZED_FRAME[prior] for prior in frames})
         for partner, frames in sorted(prior_frames_by_partner.items())
         if frames
     }
     prior_summary = "; ".join(
         f"{partner}: {', '.join(frames)}" for partner, frames in priors.items()
     ) or "none"
-    if frame not in ("in-frame", "out-of-frame") or not priors:
+    if frame is None or not priors:
         outcome = "unknown"
         explanation = "A known observed frame and at least one reported partner frame are required."
     elif any(frame in frames for frames in priors.values()):
@@ -117,41 +125,49 @@ def evaluate_frame_match(
     )
 
 
+def _normalize_chromosome(chrom: str | None) -> str | None:
+    if not chrom:
+        return None
+    return chrom.upper().removeprefix("CHR") or None
+
+
 def _score_read_through(
     annotation: Mapping[str, Any], warnings: list[str]
 ) -> FusionOncogenicityCriterion:
     resolved = annotation.get("resolved") or {}
     five = (resolved.get("five") or {}).get("structure") or {}
     three = (resolved.get("three") or {}).get("structure") or {}
+    five_chrom = _normalize_chromosome(five.get("chrom"))
+    three_chrom = _normalize_chromosome(three.get("chrom"))
     cutoff = settings.fusion_gfo_readthrough_cutoff_bp
     half_life = settings.fusion_gfo_readthrough_half_life_bp
     inputs = {
         "cutoff_bp": cutoff,
         "half_life_bp": half_life,
         "distance_bp": None,
-        "chrom": five.get("chrom") if five.get("chrom") == three.get("chrom") else None,
+        "chrom": five_chrom if five_chrom == three_chrom else None,
         "strand": five.get("strand") if five.get("strand") == three.get("strand") else None,
     }
     outcome = "unknown"
     rationale = "A partner transcript structure or chromosome is missing."
     adjusted_points = None
 
-    if five.get("chrom") and three.get("chrom"):
+    if five_chrom and three_chrom:
         strand = inputs["strand"]
         five_tss = five.get("tss_genomic")
         three_tss = three.get("tss_genomic")
         five_end = five.get("transcript_end_genomic")
-        if five["chrom"] != three["chrom"]:
+        if five_chrom != three_chrom:
             outcome, rationale = "no", "The partners are on different chromosomes."
         elif five.get("strand") in (1, -1) and three.get("strand") == -five["strand"]:
             outcome, rationale = "no", "The partners are on opposite strands."
         elif strand not in (1, -1) or five_tss is None or three_tss is None:
             rationale = "A partner strand or transcription start site is missing."
+        elif five_end is None:
+            rationale = "The 5′ partner transcript end is missing."
         elif strand * (three_tss - five_tss) < 0:
             warnings.append(_REVERSED_ORDER_WARNING)
             outcome, rationale = "ambiguous", _REVERSED_ORDER_WARNING
-        elif five_end is None:
-            rationale = "The 5′ partner transcript end is missing."
         else:
             distance = max(0, strand * (three_tss - five_end))
             inputs["distance_bp"] = distance
@@ -165,9 +181,13 @@ def _score_read_through(
                     outcome = "no"
                     rationale += " The decayed penalty is below 0.05 points."
 
-    return _criterion(
-        7, outcome, f"{rationale} {_READTHROUGH_RATIONALE}", inputs, adjusted_points=adjusted_points
+    rationale += (
+        " The panel has no formal definition of adjacent."
+        f" The configured cutoff of {cutoff:,} bp is provisional and arbitrary."
+        f" The exponential decay beyond the cutoff, with a half-life of {half_life:,} bp,"
+        " is ACGC’s adjustment."
     )
+    return _criterion(7, outcome, rationale, inputs, adjusted_points=adjusted_points)
 
 
 def score_criteria(criteria: Iterable[FusionOncogenicityCriterion]) -> float:
@@ -196,10 +216,17 @@ def assemble_classification(
     qualitative_assessment: str | None = None,
     unscored_reason: str | None = None,
 ) -> FusionOncogenicityClassification:
-    """Assemble scores, choosing the highest-scoring supplied tier for criterion 1."""
+    """Assemble scores, breaking criterion 1 ties by rubric table order.
+
+    In qualitative and unscored scenarios, zero the display points and keep the
+    would-be awarded points in inputs["informational_points"].
+    """
+    if scenario == "qualitative" and not (qualitative_assessment or "").strip():
+        raise ValueError("The qualitative scenario requires a qualitative assessment")
     if scenario == "unscored" and not unscored_reason:
         raise ValueError("The unscored scenario requires a reason")
 
+    precedent_order = {outcome: index for index, outcome in enumerate(RUBRIC_POINTS[1])}
     by_number: dict[int, FusionOncogenicityCriterion] = {}
     for criterion in pre_evaluated_criteria:
         number = criterion.number
@@ -211,8 +238,8 @@ def assemble_classification(
         if previous is not None:
             if number != 1:
                 raise ValueError(f"Criterion {number} was already supplied")
-            previous_rank = (previous.points, previous.outcome != "unknown")
-            rank = (criterion.points, criterion.outcome != "unknown")
+            previous_rank = (previous.points, -precedent_order[previous.outcome])
+            rank = (criterion.points, -precedent_order[criterion.outcome])
             if rank <= previous_rank:
                 continue
         by_number[number] = criterion
@@ -227,7 +254,19 @@ def assemble_classification(
         else _criterion(number, "unknown", "No evaluation was supplied.")
         for number in RUBRIC_POINTS
     ]
-    total = score_criteria(criteria) if scenario == "scored" else None
+    total = None
+    if scenario == "scored":
+        total = score_criteria(criteria)
+    else:
+        criteria = [
+            criterion.model_copy(
+                update={
+                    "points": 0.0,
+                    "inputs": {**criterion.inputs, "informational_points": criterion.points},
+                }
+            )
+            for criterion in criteria
+        ]
     return FusionOncogenicityClassification(
         scenario=scenario,
         total_points=total,
