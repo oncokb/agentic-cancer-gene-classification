@@ -221,6 +221,8 @@ class Settings(BaseSettings):
     fusion_annotation_api_base_url: str = ""
     fusion_annotation_api_timeout_seconds: float = 15.0
     fusion_context_cache_ttl_seconds: int = 604800
+    fusion_gfo_readthrough_cutoff_bp: int = Field(default=200_000, ge=0)
+    fusion_gfo_readthrough_half_life_bp: int = Field(default=200_000, gt=0)
 
     # Optional: OpenEvidence clinical-guideline / trial evidence lookup.
     # Off by default. When enabled, the UI renders an independent, on-demand
