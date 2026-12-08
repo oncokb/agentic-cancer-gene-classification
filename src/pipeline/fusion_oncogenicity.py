@@ -20,6 +20,7 @@ _NORMALIZED_FRAME = {
     "out-of-frame": "out-of-frame",
     "frameshift-truncating": "out-of-frame",
 }
+_OBSERVED_FRAME_STATUSES = (None, "unknown", *_NORMALIZED_FRAME)
 
 RUBRIC_POINTS: dict[int, dict[str, float]] = {
     1: {
@@ -88,7 +89,7 @@ def evaluate_frame_match(
     prior_frames_by_partner: dict[str, set[ReportedFrame]],
 ) -> FusionOncogenicityCriterion:
     """Compare the annotation's observed reading frame with reported partner frames."""
-    if observed not in (None, "unknown", *_NORMALIZED_FRAME):
+    if observed not in _OBSERVED_FRAME_STATUSES:
         raise ValueError(f"Invalid observed frame status: {observed!r}")
     frame = _NORMALIZED_FRAME.get(observed) if observed is not None else None
     for partner, frames in prior_frames_by_partner.items():
@@ -125,10 +126,11 @@ def evaluate_frame_match(
     )
 
 
-def _normalize_chromosome(chrom: str | None) -> str | None:
-    if not chrom:
+def _normalize_chromosome(chrom: str | int | None) -> str | None:
+    if chrom is None:
         return None
-    return chrom.upper().removeprefix("CHR") or None
+    name = str(chrom).upper().removeprefix("CHR")
+    return "MT" if name == "M" else name or None
 
 
 def _score_read_through(
@@ -163,11 +165,11 @@ def _score_read_through(
             outcome, rationale = "no", "The partners are on opposite strands."
         elif strand not in (1, -1) or five_tss is None or three_tss is None:
             rationale = "A partner strand or transcription start site is missing."
-        elif five_end is None:
-            rationale = "The 5′ partner transcript end is missing."
         elif strand * (three_tss - five_tss) < 0:
             warnings.append(_REVERSED_ORDER_WARNING)
             outcome, rationale = "ambiguous", _REVERSED_ORDER_WARNING
+        elif five_end is None:
+            rationale = "The 5′ partner transcript end is missing."
         else:
             distance = max(0, strand * (three_tss - five_end))
             inputs["distance_bp"] = distance
@@ -219,7 +221,8 @@ def assemble_classification(
     """Assemble scores, breaking criterion 1 ties by rubric table order.
 
     In qualitative and unscored scenarios, zero the display points and keep the
-    would-be awarded points in inputs["informational_points"].
+    would-be awarded points in inputs["informational_points"]. Store any
+    differing strict score in inputs["informational_strict_points"].
     """
     if scenario == "qualitative" and not (qualitative_assessment or "").strip():
         raise ValueError("The qualitative scenario requires a qualitative assessment")
@@ -246,7 +249,13 @@ def assemble_classification(
 
     warnings = [*(annotation.get("warnings") or []), _INTERNAL_STOPS_WARNING]
     interface = annotation.get("interface") or {}
-    by_number[5] = evaluate_frame_match(interface.get("frame_status"), prior_frames_by_partner or {})
+    observed = interface.get("frame_status")
+    if observed in _OBSERVED_FRAME_STATUSES:
+        by_number[5] = evaluate_frame_match(observed, prior_frames_by_partner or {})
+    else:
+        warnings.append(f"Criterion 5 treated unexpected observed frame status {observed!r} as unknown.")
+        by_number[5] = evaluate_frame_match("unknown", prior_frames_by_partner or {})
+        by_number[5].inputs["observed_frame_status"] = observed
     by_number[7] = _score_read_through(annotation, warnings)
     criteria = [
         by_number[number]
@@ -258,15 +267,13 @@ def assemble_classification(
     if scenario == "scored":
         total = score_criteria(criteria)
     else:
-        criteria = [
-            criterion.model_copy(
-                update={
-                    "points": 0.0,
-                    "inputs": {**criterion.inputs, "informational_points": criterion.points},
-                }
+        for index, criterion in enumerate(criteria):
+            inputs = {**criterion.inputs, "informational_points": criterion.points}
+            if criterion.strict_points is not None and criterion.strict_points != criterion.points:
+                inputs["informational_strict_points"] = criterion.strict_points
+            criteria[index] = criterion.model_copy(
+                update={"points": 0.0, "strict_points": None, "inputs": inputs}
             )
-            for criterion in criteria
-        ]
     return FusionOncogenicityClassification(
         scenario=scenario,
         total_points=total,

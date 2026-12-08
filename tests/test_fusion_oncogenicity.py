@@ -147,6 +147,25 @@ def test_frame_assembly_uses_frame_status_and_ignores_internal_stops():
     assert annotation["warnings"][0] in result.warnings
 
 
+@pytest.mark.parametrize("observed", ["unexpected", ["in-frame"]])
+def test_frame_assembly_warns_about_unexpected_observed_status(observed):
+    annotation = annotation_payload()
+    annotation["interface"]["frame_status"] = observed
+    result = assemble_classification(annotation, prior_frames_by_partner={"GENE3": {"in-frame"}})
+    criterion = result.criteria[4]
+    assert (criterion.outcome, criterion.points) == ("unknown", 0)
+    assert criterion.inputs["observed_frame_status"] == observed
+    assert any(f"unexpected observed frame status {observed!r}" in warning for warning in result.warnings)
+
+
+def test_frame_assembly_rejects_invalid_prior_even_with_unexpected_observed_status():
+    annotation = annotation_payload()
+    annotation["interface"]["frame_status"] = "unexpected"
+    invalid_priors = {"GENE3": {"unknown"}}
+    with pytest.raises(ValueError, match="Invalid prior frame status"):
+        assemble_classification(annotation, prior_frames_by_partner=invalid_priors)  # type: ignore[arg-type]
+
+
 @pytest.mark.parametrize("strand", [1, -1])
 @pytest.mark.parametrize(
     ("distance", "points", "outcome", "strict_points"),
@@ -222,11 +241,30 @@ def test_read_through_requires_five_prime_transcript_end():
     assert "transcript end is missing" in criterion.rationale
 
 
+def test_reversed_read_through_order_is_ambiguous_without_five_prime_end():
+    annotation = annotation_payload()
+    resolved = annotation["resolved"]
+    five = resolved["five"]["structure"]
+    del five["transcript_end_genomic"]
+    resolved["three"]["structure"]["tss_genomic"] = five["tss_genomic"] - 1
+    result = assemble_classification(annotation)
+    criterion = result.criteria[6]
+    assert (criterion.outcome, criterion.points) == ("ambiguous", 0)
+    assert criterion.inputs["distance_bp"] is None
+    assert any("3′ partner is upstream" in warning for warning in result.warnings)
+
+
 @pytest.mark.parametrize(
     ("five_chrom", "three_chrom", "normalized"),
-    [("chr12", "12", "12"), ("X", "ChRx", "X")],
+    [
+        ("chr12", "12", "12"),
+        ("X", "ChRx", "X"),
+        (12, "chr12", "12"),
+        ("chrM", "MT", "MT"),
+        ("M", "chrMT", "MT"),
+    ],
 )
-def test_read_through_normalizes_chromosome_prefix(five_chrom, three_chrom, normalized):
+def test_read_through_normalizes_chromosome_names(five_chrom, three_chrom, normalized):
     annotation = annotation_payload(distance=150_000)
     annotation["resolved"]["five"]["structure"]["chrom"] = five_chrom
     annotation["resolved"]["three"]["structure"]["chrom"] = three_chrom
@@ -279,7 +317,9 @@ def test_scenarios_without_a_score(scenario, metadata):
     assert result.rubric_version == RUBRIC_VERSION
     assert [criterion.points for criterion in result.criteria] == [0] * 8
     assert [c.inputs["informational_points"] for c in result.criteria] == [2, 0, 0, 0, 1, 0, -2, 0]
-    assert result.criteria[6].strict_points == 0
+    assert all(criterion.strict_points is None for criterion in result.criteria)
+    assert result.criteria[6].inputs["informational_strict_points"] == 0
+    assert "informational_strict_points" not in result.criteria[4].inputs
     assert result.criteria[6].outcome == "yes"
     assert precedent.points == 2
     assert "informational_points" not in precedent.inputs
