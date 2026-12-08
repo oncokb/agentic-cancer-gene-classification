@@ -1,7 +1,7 @@
-"""Deterministic scoring for the draft VICC Gene Fusion Oncogenicity rubric."""
+"""Score fusions using the draft rubric from the VICC GFO workgroup presentation, 2026-12-04."""
 
 from collections.abc import Iterable, Mapping
-from typing import Any
+from typing import Any, Literal
 
 from src.config import settings
 from src.models.schema import (
@@ -11,7 +11,9 @@ from src.models.schema import (
     FusionOncogenicityScenario,
 )
 
-RUBRIC_VERSION = "vicc-gfo-draft@fusion-annotation-7e65eb3"
+RUBRIC_VERSION = "vicc-gfo-draft-2026-12-04@fusion-annotation-7e65eb3"
+
+ReportedFrame = Literal["in-frame", "out-of-frame"]
 
 RUBRIC_POINTS: dict[int, dict[str, float]] = {
     1: {
@@ -56,6 +58,7 @@ def _criterion(
     inputs: dict[str, Any] | None = None,
     *,
     adjusted_points: float | None = None,
+    method: Literal["deterministic", "evidence", "llm"] = "deterministic",
 ) -> FusionOncogenicityCriterion:
     code, label = _CRITERIA[number]
     rubric_points = RUBRIC_POINTS[number][outcome]
@@ -72,29 +75,45 @@ def _criterion(
         outcome=outcome,
         points=points,
         strict_points=strict_points,
-        method="deterministic",
+        method=method,
         rationale=rationale,
         inputs=inputs or {},
     )
 
 
-def _score_frame(annotation: Mapping[str, Any]) -> FusionOncogenicityCriterion:
-    interface = annotation.get("interface") or {}
-    frame_status = interface.get("frame_status")
-    in_frame = interface.get("in_frame")
-    outcome = "unknown"
-    if in_frame is not None:
-        if frame_status == "in-frame":
-            outcome = "yes"
-        elif frame_status in ("out-of-frame", "frameshift-truncating"):
-            outcome = "no"
+def evaluate_frame_match(
+    observed: str | None,
+    prior_frames_by_partner: dict[str, set[ReportedFrame]],
+) -> FusionOncogenicityCriterion:
+    """Compare the annotation's observed reading frame with reported partner frames."""
+    frame = "out-of-frame" if observed == "frameshift-truncating" else observed
+    priors = {
+        partner: sorted(frames)
+        for partner, frames in sorted(prior_frames_by_partner.items())
+        if frames
+    }
+    prior_summary = "; ".join(
+        f"{partner}: {', '.join(frames)}" for partner, frames in priors.items()
+    ) or "none"
+    if frame not in ("in-frame", "out-of-frame") or not priors:
+        outcome = "unknown"
+        explanation = "A known observed frame and at least one reported partner frame are required."
+    elif any(frame in frames for frames in priors.values()):
+        outcome = "yes"
+        explanation = "The observed frame matches a reported partner frame."
+    else:
+        outcome = "no"
+        explanation = "The observed frame differs from all reported partner frames."
+
+    observed_summary = observed or "unknown"
+    if observed == "frameshift-truncating":
+        observed_summary += " (compared as out-of-frame)"
     return _criterion(
         5,
         outcome,
-        "The annotation did not resolve the reading frame."
-        if outcome == "unknown"
-        else f"The annotation reports a frame status of {frame_status}.",
-        {"frame_status": frame_status, "in_frame": in_frame},
+        f"Observed frame: {observed_summary}. Reported partner frames: {prior_summary}. {explanation}",
+        {"observed_frame_status": observed, "prior_frames_by_partner": priors},
+        method="evidence",
     )
 
 
@@ -172,25 +191,35 @@ def assemble_classification(
     annotation: Mapping[str, Any],
     *,
     pre_evaluated_criteria: Iterable[FusionOncogenicityCriterion] = (),
+    prior_frames_by_partner: dict[str, set[ReportedFrame]] | None = None,
     scenario: FusionOncogenicityScenario = "scored",
     qualitative_assessment: str | None = None,
     unscored_reason: str | None = None,
 ) -> FusionOncogenicityClassification:
-    """Assemble deterministic and previously evaluated criteria for the selected scenario."""
+    """Assemble scores, choosing the highest-scoring supplied tier for criterion 1."""
     if scenario == "unscored" and not unscored_reason:
         raise ValueError("The unscored scenario requires a reason")
 
     by_number: dict[int, FusionOncogenicityCriterion] = {}
     for criterion in pre_evaluated_criteria:
         number = criterion.number
-        if number in (5, 7) or number in by_number:
-            raise ValueError(f"Criterion {number} is deterministic or was already supplied")
+        if number in (5, 7):
+            raise ValueError(f"Criterion {number} is evaluated during assembly")
         if criterion.points != RUBRIC_POINTS[number][criterion.outcome]:
             raise ValueError(f"Criterion {number} points must match the rubric")
+        previous = by_number.get(number)
+        if previous is not None:
+            if number != 1:
+                raise ValueError(f"Criterion {number} was already supplied")
+            previous_rank = (previous.points, previous.outcome != "unknown")
+            rank = (criterion.points, criterion.outcome != "unknown")
+            if rank <= previous_rank:
+                continue
         by_number[number] = criterion
 
     warnings = [*(annotation.get("warnings") or []), _INTERNAL_STOPS_WARNING]
-    by_number[5] = _score_frame(annotation)
+    interface = annotation.get("interface") or {}
+    by_number[5] = evaluate_frame_match(interface.get("frame_status"), prior_frames_by_partner or {})
     by_number[7] = _score_read_through(annotation, warnings)
     criteria = [
         by_number[number]

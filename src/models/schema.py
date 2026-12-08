@@ -946,8 +946,6 @@ class FusionOncogenicityClassification(BaseModel):
     scenario: FusionOncogenicityScenario
     total_points: float | None = None
     classification: FusionOncogenicityClass | None = None
-    # TODO: Define confidence from the VICC GFO presentation slides.
-    confidence: None = None
     criteria: list[FusionOncogenicityCriterion] = Field(default_factory=list)
     qualitative_assessment: str | None = None
     unscored_reason: str | None = None

@@ -5,8 +5,10 @@ from src.models.schema import FusionOncogenicityCriterion
 from src.pipeline.fusion_oncogenicity import (
     RUBRIC_POINTS,
     RUBRIC_VERSION,
+    ReportedFrame,
     assemble_classification,
     classify,
+    evaluate_frame_match,
     score_criteria,
 )
 
@@ -86,26 +88,38 @@ def test_class_thresholds(total, expected):
 
 
 @pytest.mark.parametrize(
-    ("interface", "outcome", "points"),
+    ("observed", "prior_frames", "outcome", "points"),
     [
-        ({"frame_status": "in-frame", "in_frame": True}, "yes", 1),
-        ({"frame_status": "out-of-frame", "in_frame": False}, "no", -1),
-        ({"frame_status": "frameshift-truncating", "in_frame": False}, "no", -1),
-        ({"frame_status": "unknown", "in_frame": True}, "unknown", 0),
-        ({"in_frame": True}, "unknown", 0),
-        ({"frame_status": "in-frame", "in_frame": None}, "unknown", 0),
-        (None, "unknown", 0),
+        ("in-frame", {"GENE5": {"in-frame"}}, "yes", 1),
+        ("in-frame", {"GENE5": {"out-of-frame"}, "GENE3": {"in-frame"}}, "yes", 1),
+        ("in-frame", {"GENE5": {"out-of-frame"}}, "no", -1),
+        ("out-of-frame", {"GENE3": {"out-of-frame"}}, "yes", 1),
+        ("frameshift-truncating", {"GENE3": {"out-of-frame", "in-frame"}}, "yes", 1),
+        ("frameshift-truncating", {"GENE3": {"in-frame"}}, "no", -1),
+        ("unknown", {"GENE3": {"in-frame"}}, "unknown", 0),
+        (None, {"GENE3": {"in-frame"}}, "unknown", 0),
+        ("in-frame", {}, "unknown", 0),
+        ("in-frame", {"GENE3": set()}, "unknown", 0),
     ],
 )
-def test_frame(interface, outcome, points):
+def test_frame_match(observed, prior_frames, outcome, points):
+    criterion = evaluate_frame_match(observed, prior_frames)
+    assert (criterion.outcome, criterion.points, criterion.method) == (outcome, points, "evidence")
+    assert criterion.inputs["observed_frame_status"] == observed
+    assert criterion.inputs["prior_frames_by_partner"] == {
+        partner: sorted(frames) for partner, frames in prior_frames.items() if frames
+    }
+    assert f"Observed frame: {observed or 'unknown'}" in criterion.rationale
+    for partner, frames in prior_frames.items():
+        if frames:
+            assert f"{partner}: {', '.join(sorted(frames))}" in criterion.rationale
+
+
+def test_frame_assembly_uses_frame_status_and_ignores_internal_stops():
     annotation = annotation_payload()
-    annotation["interface"] = (
-        {**annotation["interface"], **interface} if interface and "frame_status" in interface
-        else interface
-    )
-    result = assemble_classification(annotation)
+    result = assemble_classification(annotation, prior_frames_by_partner={"GENE3": {"in-frame"}})
     criterion = result.criteria[4]
-    assert (criterion.outcome, criterion.points) == (outcome, points)
+    assert criterion == evaluate_frame_match("in-frame", {"GENE3": {"in-frame"}})
     assert "internal_stops" not in criterion.inputs
     assert any("internal_stops" in warning for warning in result.warnings)
     assert annotation["warnings"][0] in result.warnings
@@ -208,7 +222,7 @@ def test_scenarios_without_a_score(scenario, metadata):
     assert result.scenario == scenario
     assert result.total_points is None
     assert result.classification is None
-    assert result.confidence is None
+    assert "confidence" not in result.model_dump()
     assert result.rubric_version == RUBRIC_VERSION
     for field, value in metadata.items():
         assert getattr(result, field) == value
@@ -229,10 +243,10 @@ def test_pre_evaluated_criteria_and_evidence_gaps():
         annotation_payload(distance=400_000), pre_evaluated_criteria=[precedent]
     )
     assert result.criteria[0] == precedent
-    assert result.total_points == score_criteria(result.criteria) == 1
+    assert result.total_points == score_criteria(result.criteria) == 0
     assert result.classification == "VUS"
     unknowns = [criterion for criterion in result.criteria if criterion.outcome == "unknown"]
-    assert [criterion.number for criterion in unknowns] == [2, 3, 4, 6, 8]
+    assert [criterion.number for criterion in unknowns] == [2, 3, 4, 5, 6, 8]
     assert all(criterion.points == 0 for criterion in unknowns)
     assert result.evidence_gaps == [criterion.label for criterion in unknowns]
 
@@ -250,3 +264,84 @@ def test_criterion_rejects_outcomes_from_another_criterion():
             number=5, code="frame", label="Frame", outcome="both", points=2,
             method="deterministic", rationale="Example",
         )
+
+
+
+def reported_criterion(number, outcome, rationale):
+    return FusionOncogenicityCriterion(
+        number=number,
+        code=f"criterion_{number}",
+        label=f"Criterion {number}",
+        outcome=outcome,
+        points=RUBRIC_POINTS[number][outcome],
+        method="evidence",
+        rationale=rationale,
+    )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_precedent_uses_highest_applicable_tier(reverse):
+    tiers = [
+        reported_criterion(1, "partner_case_report_or_database", "A partner is in a database."),
+        reported_criterion(1, "pair_case_report_or_database", "The pair has a case report."),
+        reported_criterion(1, "pair_multiple_publications", "Multiple studies report the pair."),
+    ]
+    result = assemble_classification({}, pre_evaluated_criteria=reversed(tiers) if reverse else tiers)
+    assert result.criteria[0] == tiers[-1]
+
+
+def test_znf708_rb1_slide_example():
+    # Pediatric choroid plexus carcinoma, GRCh37. PMID 33827698 reports an in-frame RB1 fusion.
+    annotation = annotation_payload()
+    annotation["interface"].update(five_gene="ZNF708", three_gene="RB1")
+    resolved = annotation["resolved"]
+    resolved["genome_build"] = "GRCh37"
+    for side, gene, chrom, breakpoint in [
+        ("five", "ZNF708", "19", 21_512_012),
+        ("three", "RB1", "13", 49_027_129),
+    ]:
+        resolved[side].update(gene=gene, breakpoint={"type": "genomic", "genomic_position": breakpoint})
+        resolved[side]["structure"] = {"chrom": chrom}
+
+    priors: dict[str, set[ReportedFrame]] = {"RB1": {"in-frame"}}
+    criteria = [
+        reported_criterion(1, "partner_case_report_or_database", "ZNF708 is database-only."),
+        reported_criterion(1, "partner_multiple_publications", "Multiple studies report RB1 fusions."),
+        reported_criterion(2, "one", "RB1 has precedent in this orientation."),
+        reported_criterion(3, "one", "One junction exon has precedent."),
+        reported_criterion(4, "one", "The consequence fits one partner."),
+        reported_criterion(6, "multiple_neoplasms", "RB1 fusions occur in multiple neoplasm types."),
+        reported_criterion(8, "unknown", "Partner similarity is unknown."),
+    ]
+    result = assemble_classification(
+        annotation, pre_evaluated_criteria=criteria, prior_frames_by_partner=priors
+    )
+    assert result.criteria[0] == criteria[1]
+    assert result.criteria[4] == evaluate_frame_match("in-frame", priors)
+    assert result.criteria[4].outcome == "yes"
+    assert (result.criteria[6].outcome, result.criteria[6].method) == ("no", "deterministic")
+    assert [criterion.points for criterion in result.criteria] == [1, 1, 1, 1, 1, 1, 0, 0]
+    assert (result.total_points, result.classification) == (6, "Likely oncogenic")
+
+
+def test_med14_hoxa9_slide_example():
+    # B-ALL. The itemization beyond criteria 1 and 2 is illustrative.
+    annotation = annotation_payload()
+    annotation["interface"].update(five_gene="MED14", three_gene="HOXA9")
+    annotation["resolved"]["five"]["structure"]["chrom"] = "X"
+    annotation["resolved"]["three"]["structure"]["chrom"] = "7"
+    criteria = [
+        reported_criterion(1, "pair_multiple_publications", "Multiple studies report the pair."),
+        reported_criterion(2, "both", "Both partners have precedent in their respective orientations."),
+        reported_criterion(3, "both", "Both junction exons have precedent."),
+        reported_criterion(4, "one", "The consequence fits one partner."),
+        reported_criterion(6, "multiple_neoplasms", "The pair has been reported across neoplasms."),
+    ]
+    result = assemble_classification(
+        annotation,
+        pre_evaluated_criteria=criteria,
+        prior_frames_by_partner={"HOXA9": {"in-frame"}},
+    )
+    assert [criterion.points for criterion in result.criteria] == [2, 2, 2, 1, 1, 1, 0, 0]
+    assert result.total_points == 9
+    assert result.classification == classify(9) == "Likely oncogenic"
