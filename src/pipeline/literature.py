@@ -25,7 +25,7 @@ from bisect import bisect_left
 from datetime import datetime, timezone
 from functools import lru_cache
 from time import monotonic
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import anthropic
 import httpx
@@ -1524,25 +1524,31 @@ async def _retrieve_fusion_partner_records(
     tumor_type: Optional[str],
     agnostic: bool,
     max_results: int,
+    strict: bool = False,
 ) -> List[LiteratureRecord]:
     """Cached, Tier-1-only retrieval — no Tier 2 agentic fallback, since this is an
-    optional curator-triggered follow-up rather than part of the core annotation."""
-    cache_key = "fusion_partner_evidence:" + json.dumps(
-        {
-            "gene": gene.strip().upper(),
-            "tumor_type": (
-                " ".join((tumor_type or "").strip().lower().split()) if tumor_type and not agnostic else None
-            ),
-            "agnostic": agnostic,
-            "max_results": max_results,
-        },
-        sort_keys=True,
-    )
+    optional curator-triggered follow-up rather than part of the core annotation.
+
+    strict raises NCBIResponseError on a malformed PubMed search response
+    instead of treating it as "no precedent", so nothing is cached."""
+    key_fields: Dict[str, Any] = {
+        "gene": gene.strip().upper(),
+        "tumor_type": (
+            " ".join((tumor_type or "").strip().lower().split()) if tumor_type and not agnostic else None
+        ),
+        "agnostic": agnostic,
+        "max_results": max_results,
+    }
+    if strict:
+        key_fields["strict"] = True
+    cache_key = "fusion_partner_evidence:" + json.dumps(key_fields, sort_keys=True)
 
     async def _compute() -> List[dict]:
         queries = _fusion_partner_precedent_queries(gene, tumor_type, agnostic)
         client = _get_ncbi_client()
-        pmid_lists = await asyncio.gather(*[_esearch(q, max_results, client) for q in queries])
+        # Lenient calls keep their original signature (and cache keys).
+        esearch_options = {"strict": True} if strict else {}
+        pmid_lists = await asyncio.gather(*[_esearch(q, max_results, client, **esearch_options) for q in queries])
         seen_pmids: Set[str] = set()
         pmids: List[str] = []
         for pmid_list in pmid_lists:
@@ -1571,6 +1577,7 @@ async def retrieve_fusion_partner_evidence(
     agnostic: bool = False,
     exclude_pmids: Optional[Set[str]] = None,
     max_results: Optional[int] = None,
+    strict: bool = False,
 ) -> FusionPartnerEvidenceResult:
     """
     Return deterministic evidence for whether `gene` has precedent as an oncogenic
@@ -1581,7 +1588,7 @@ async def retrieve_fusion_partner_evidence(
     """
     max_results = max_results or settings.fusion_partner_evidence_max_results
     exclude = exclude_pmids or set()
-    records = await _retrieve_fusion_partner_records(gene, tumor_type, agnostic, max_results)
+    records = await _retrieve_fusion_partner_records(gene, tumor_type, agnostic, max_results, strict=strict)
     records = [record for record in records if record.pmid not in exclude]
 
     scope = "tumor_type_scoped" if (tumor_type and not agnostic) else "all_tumor_types"
@@ -1841,8 +1848,15 @@ async def _esearch(
     *,
     use_cache: bool = True,
     filter_retracted: bool = True,
+    strict: bool = False,
 ) -> List[str]:
-    """Return matching PMIDs; existence checks can bypass cache and retraction filtering."""
+    """Return matching PMIDs; existence checks can bypass cache and retraction filtering.
+
+    strict validates the response shape the way uncached existence checks do,
+    raising NCBIResponseError (so nothing is cached) when NCBI answers HTTP 200
+    with an error body instead of an empty idlist. Strict results are cached
+    under their own key so earlier lenient entries are never reused.
+    """
     search_query = _exclude_retracted_query(query) if filter_retracted else query
 
     async def _fetch() -> List[str]:
@@ -1851,7 +1865,7 @@ async def _esearch(
         )
         resp = await _ncbi_post(ESEARCH_URL, params, client, timeout=15.0)
         payload = resp.json()
-        if not use_cache:
+        if strict or not use_cache:
             result = payload.get("esearchresult") if isinstance(payload, dict) else None
             if (
                 not isinstance(result, dict)
@@ -1866,7 +1880,8 @@ async def _esearch(
 
     if not use_cache:
         return await _fetch()
-    return await cached_call(f"pubmed:esearch:{search_query}:{max_results}", _fetch)
+    prefix = "pubmed:esearch:strict" if strict else "pubmed:esearch"
+    return await cached_call(f"{prefix}:{search_query}:{max_results}", _fetch)
 
 
 async def _esearch_since(

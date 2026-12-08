@@ -940,13 +940,31 @@ async def _overlay_annotation_job(job: AnnotationJobStatusResponse, run_store: A
     )
 
 
-def _fusion_evidence_inputs(fusions: List[FusionInput]) -> List[FusionInput]:
-    seen: set[tuple[str, Optional[str]]] = set()
+_BREAKPOINT_FIELDS = (
+    "five_exon", "three_exon", "five_genomic", "three_genomic", "five_transcript", "three_transcript",
+)
+
+
+def _breakpoint_identity(values: Dict[str, Any]) -> tuple[tuple[str, str], ...]:
+    """Sorted (field, value) pairs for the breakpoints/transcripts given; the
+    same shape as FusionOncogenicityClassification.scored_input."""
+    return tuple(sorted(
+        (name, str(values[name])) for name in _BREAKPOINT_FIELDS if values.get(name) not in (None, "")
+    ))
+
+
+def _fusion_evidence_inputs(fusions: List[FusionInput], breakpoint_aware: bool = False) -> List[FusionInput]:
+    """Deduplicate fusion inputs by pair and tumor type. With breakpoint_aware
+    (GFO scoring on), inputs that differ in breakpoints or transcripts stay
+    separate, since each gets its own classification."""
+    seen: set[tuple] = set()
     inputs: List[FusionInput] = []
     for item in fusions:
         if not is_fusion_input(item.fusion):
             continue
-        key = (item.fusion, " ".join((item.tumor_type or "").strip().lower().split()) or None)
+        key: tuple = (item.fusion, " ".join((item.tumor_type or "").strip().lower().split()) or None)
+        if breakpoint_aware:
+            key = (*key, _breakpoint_identity(item.model_dump()))
         if key in seen:
             continue
         seen.add(key)
@@ -1084,29 +1102,61 @@ def _fusion_evidence_succeeded(item: Dict[str, Any]) -> bool:
     return item.get("retrieval_status") != "failed" and not item.get("partial")
 
 
+def _fusion_evidence_identity(item: Dict[str, Any]) -> tuple:
+    """_fusion_evidence_key plus the breakpoints a GFO classification was
+    computed for (empty for literature-only items)."""
+    oncogenicity = item.get("oncogenicity")
+    scored = oncogenicity.get("scored_input") if isinstance(oncogenicity, dict) else None
+    return (*_fusion_evidence_key(item), _breakpoint_identity(scored or {}))
+
+
+def _combine_fusion_evidence(existing: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[str, Any]:
+    """Merge literature and classification independently: a failed or partial
+    lookup keeps the existing successful literature, and an incoming item
+    without a classification (scoring off) keeps the existing one."""
+    keep_existing = _fusion_evidence_succeeded(existing) and not _fusion_evidence_succeeded(incoming)
+    merged = dict(existing if keep_existing else incoming)
+    oncogenicity = incoming.get("oncogenicity") or existing.get("oncogenicity")
+    if oncogenicity is not None:
+        merged["oncogenicity"] = oncogenicity
+    else:
+        merged.pop("oncogenicity", None)
+    return merged
+
+
 def _merge_fusion_evidence(
     existing: List[Dict[str, Any]], incoming: List[Dict[str, Any]]
 ) -> List[Dict[str, Any]]:
-    """Replace matching items in place, keep every other item, then append
-    incoming items the run didn't already have. A failed or partial lookup
-    never replaces an item that succeeded, so a re-run whose lookup fails
-    keeps the run's earlier evidence."""
-    replacements = {_fusion_evidence_key(item): item for item in incoming}
+    """Merge matching items in place, keep every other item, then append
+    incoming items the run didn't already have.
+
+    Items match on pair, tumor type and classified breakpoints. A literature-only
+    incoming item (scoring off) refreshes the literature of every stored item
+    for its pair and tumor type, keeping their classifications. A stored item
+    with no classification is adopted by the first new classified input for its
+    pair and tumor type."""
+    replacements = {_fusion_evidence_identity(item): item for item in incoming}
     merged: List[Dict[str, Any]] = []
-    replaced: set[tuple[str, Optional[str]]] = set()
+    used: set[tuple] = set()
     for item in existing:
-        key = _fusion_evidence_key(item)
-        if key in replacements:
-            incoming_item = replacements[key]
-            keep_existing = _fusion_evidence_succeeded(item) and not _fusion_evidence_succeeded(incoming_item)
-            merged.append(item if keep_existing else incoming_item)
-            replaced.add(key)
-        else:
+        key = _fusion_evidence_identity(item)
+        match = key if key in replacements else None
+        if match is None:
+            match = next(
+                (k for k, v in replacements.items() if k[:2] == key[:2] and v.get("oncogenicity") is None),
+                None,
+            )
+        if match is None and item.get("oncogenicity") is None:
+            match = next((k for k in replacements if k[:2] == key[:2] and k not in used), None)
+        if match is None:
             merged.append(item)
+            continue
+        merged.append(_combine_fusion_evidence(item, replacements[match]))
+        used.add(match)
     for key, item in replacements.items():
-        if key not in replaced:
+        if key not in used:
             merged.append(item)
-            replaced.add(key)
+            used.add(key)
     return merged
 
 
@@ -2680,7 +2730,7 @@ async def create_fusion_evidence_job(
                 status_code=403,
                 detail="Only this run's owner or an administrator may update it.",
             )
-    fusion_inputs = _fusion_evidence_inputs(request.fusions)
+    fusion_inputs = _fusion_evidence_inputs(request.fusions, breakpoint_aware=settings.fusion_gfo_scoring_enabled)
     job_id = str(uuid.uuid4())
     job = FusionEvidenceJobStatusResponse(
         job_id=job_id,

@@ -325,6 +325,19 @@ async def fetch_fusion_annotation(parsed: ParsedFusionInput) -> dict:
             str(item.get("error") or "fusion-annotation service returned no annotation result."),
             transient=True,
         )
+    resolved = result.get("resolved")
+    if (
+        not isinstance(result.get("interface"), dict)
+        or not result["interface"]
+        or not isinstance(resolved, dict)
+        or not isinstance(resolved.get("five"), dict)
+        or not isinstance(resolved.get("three"), dict)
+    ):
+        raise FusionAnnotationUnavailable(
+            "fusion-annotation service returned an incomplete annotation result "
+            "(missing interface or resolved partners).",
+            transient=True,
+        )
     return result
 
 
