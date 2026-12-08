@@ -4,6 +4,12 @@ from urllib.parse import urlsplit
 from pydantic import Field, PrivateAttr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# Version of the GFO evidence-evaluation prompt and tool schema
+# (src/pipeline/fusion_oncogenicity_evidence.py). Together with
+# fusion_oncogenicity.RUBRIC_VERSION it forms the classification cache key, so
+# bump it whenever the prompt or tool schema changes.
+FUSION_GFO_PROMPT_VERSION = "gfo-evidence-v1"
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
@@ -223,6 +229,12 @@ class Settings(BaseSettings):
     fusion_context_cache_ttl_seconds: int = 604800
     fusion_gfo_readthrough_cutoff_bp: int = Field(default=200_000, ge=0)
     fusion_gfo_readthrough_half_life_bp: int = Field(default=200_000, gt=0)
+    # Experimental VICC GFO oncogenicity scoring, computed per fusion inside the
+    # background fusion-evidence job. Needs the fusion-annotation API above;
+    # when that is disabled each fusion gets an unscored result with a reason.
+    fusion_gfo_scoring_enabled: bool = False
+    fusion_gfo_cache_ttl_seconds: int = 604800
+    fusion_gfo_max_tokens: int = Field(default=4096, gt=0)
 
     # Optional: OpenEvidence clinical-guideline / trial evidence lookup.
     # Off by default. When enabled, the UI renders an independent, on-demand

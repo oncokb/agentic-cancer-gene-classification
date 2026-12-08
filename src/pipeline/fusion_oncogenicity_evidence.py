@@ -1,0 +1,524 @@
+"""Evaluate the VICC GFO rubric's evidence criteria for one fusion and classify it.
+
+Inputs are the raw fusion-annotation result (fetched through the existing
+`/api/annotate/batch` client), ACGC's exact-pair PubMed evidence, each
+partner's fusion-precedent evidence and the annotation's CIViC `knowledge`.
+
+One Anthropic tool-use call per fusion picks an outcome for criteria 1, 2, 3,
+4, 6 and 8 from the outcomes in RUBRIC_POINTS, reports prior partner frames
+for criterion 5, flags germline or normal-tissue fusions and writes the
+Scenario 2 qualitative assessment. The model never computes points, totals or
+classes: assemble_classification does. PMIDs the model cites must come from
+the evidence in the prompt; anything else is dropped with a warning.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+from dataclasses import asdict
+from typing import Any, Iterable, Mapping, Optional
+
+from src.config import FUSION_GFO_PROMPT_VERSION, settings
+from src.models.schema import (
+    EvidenceCard,
+    FusionEvidenceResult,
+    FusionOncogenicityClassification,
+    FusionOncogenicityCriterion,
+    FusionOncogenicityEvidence,
+    FusionOncogenicityScenario,
+    FusionPartnerEvidenceResult,
+)
+from src.pipeline.cache import cached_call
+from src.pipeline.fusion_context import (
+    FusionAnnotationUnavailable,
+    ParsedFusionInput,
+    fetch_fusion_annotation,
+)
+from src.pipeline.fusion_oncogenicity import (
+    _CRITERIA,
+    RUBRIC_POINTS,
+    RUBRIC_VERSION,
+    ReportedFrame,
+    assemble_classification,
+)
+from src.pipeline.literature import retrieve_fusion_partner_evidence
+from src.pipeline.llm_client import complete_with_tool
+
+logger = logging.getLogger(__name__)
+
+LLM_CRITERIA = (1, 2, 3, 4, 6, 8)
+SOURCE_TYPES = ("peer-reviewed publication", "case report", "database", "preprint")
+FRAME_VALUES = ("in-frame", "out-of-frame", "frameshift-truncating")
+_ABSTRACT_CHARS = 1200
+_KNOWLEDGE_CHARS = 4000
+_PMID_PATTERN = re.compile(r"(?i)pmid\W{0,4}(\d{4,9})")
+
+SYSTEM_PROMPT = """\
+You evaluate gene fusions against the draft VICC Gene Fusion Oncogenicity (GFO) rubric.
+
+For each criterion, pick exactly one of the allowed outcomes and justify it only with the
+evidence supplied in the prompt and well-established gene biology. Never compute points,
+totals or a classification: code does that from your outcomes.
+
+Criteria:
+1. Prior fusion reports. pair_multiple_publications: the exact pair is reported in multiple
+   peer-reviewed publications. pair_case_report_or_database: the pair appears only in a case
+   report or a database. partner_multiple_publications: a partner (not the pair) is reported in
+   fusions in multiple publications. partner_case_report_or_database: a partner appears only
+   in case reports or databases. Pick the strongest outcome the evidence supports.
+2. Each partner's prior fusions place it in the same 5'/3' orientation as here: both / one / neither.
+3. The junction exons were previously described for each partner: both / one / neither.
+4. The predicted consequence (gain or loss of function) is consistent with each partner's role,
+   considering retained/lost domains and regulatory elements (e.g. a promoter swap): both / one /
+   neither, or unknown.
+6. The fusion, or a partner's fusions, is described in the neoplasm under study:
+   restricted_to_entity (only in this entity), multiple_neoplasms, no, or unknown.
+8. A novel partner is functionally similar to the known partners of the other gene: yes / no,
+   n/a when no partner is novel, or unknown.
+
+Criterion 5 (frame) and 7 (read-through) are computed in code. For criterion 5, report the
+reading frames under which each partner's oncogenic fusions were previously reported.
+
+Use "unknown" whenever the supplied evidence does not settle a criterion.
+Tag every evidence statement with its source type. Weigh database-only evidence below
+peer-reviewed publications: databases can contain artefacts and unreviewed submissions.
+Cite only PMIDs that appear in the prompt.
+
+Flag fusions known to occur in the germline or in normal tissue (e.g. TFG::ADGRG7) and say why.
+When the prompt says neither partner has fusion precedent, write the qualitative assessment:
+each partner's oncogene/tumor-suppressor role, whether the frame is consistent with that role,
+read-through risk, and documented oncogenic SNVs/indels in the partners.
+"""
+
+
+def _evidence_items_schema() -> dict:
+    return {
+        "type": "array",
+        "items": {
+            "type": "object",
+            "required": ["text", "source_type"],
+            "properties": {
+                "text": {"type": "string"},
+                "source_type": {"type": "string", "enum": list(SOURCE_TYPES)},
+                "pmids": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+    }
+
+
+def _criterion_schema(number: int) -> dict:
+    return {
+        "type": "object",
+        "required": ["outcome", "rationale"],
+        "properties": {
+            "outcome": {"type": "string", "enum": list(RUBRIC_POINTS[number])},
+            "rationale": {"type": "string"},
+            "evidence": _evidence_items_schema(),
+            "pmids": {"type": "array", "items": {"type": "string"}},
+        },
+    }
+
+
+def _frames_schema() -> dict:
+    return {"type": "array", "items": {"type": "string", "enum": list(FRAME_VALUES)}}
+
+
+GFO_TOOL: dict = {
+    "name": "evaluate_fusion_gfo_criteria",
+    "description": (
+        "Record VICC GFO criterion outcomes for one fusion, grounded in the supplied evidence. "
+        "Only cite PMIDs explicitly provided in the prompt."
+    ),
+    "input_schema": {
+        "type": "object",
+        "required": [
+            *(f"criterion_{number}" for number in LLM_CRITERIA),
+            "prior_reported_frames",
+            "germline_or_normal_tissue",
+        ],
+        "properties": {
+            **{f"criterion_{number}": _criterion_schema(number) for number in LLM_CRITERIA},
+            "prior_reported_frames": {
+                "type": "object",
+                "description": "Frames of previously reported oncogenic fusions, per partner side (criterion 5).",
+                "properties": {"five_prime": _frames_schema(), "three_prime": _frames_schema()},
+            },
+            "germline_or_normal_tissue": {
+                "type": "object",
+                "required": ["flag"],
+                "properties": {"flag": {"type": "boolean"}, "reason": {"type": "string"}},
+            },
+            "qualitative_assessment": {
+                "type": "object",
+                "description": "Scenario 2 only: neither partner has prior fusion precedent.",
+                "properties": {
+                    "partner_roles": {"type": "string"},
+                    "frame_consistency": {"type": "string"},
+                    "read_through": {"type": "string"},
+                    "oncogenic_snvs_indels": {"type": "string"},
+                    "summary": {"type": "string"},
+                },
+            },
+        },
+    },
+}
+
+
+class _TransientOncogenicity(Exception):
+    """Raised from the cache compute step so cached_call never caches a result
+    built on a transient failure (mirrors main._TransientFusionContextError)."""
+
+    def __init__(self, result: FusionOncogenicityClassification) -> None:
+        self.result = result
+
+
+def _normalize_tumor_type(tumor_type: Optional[str]) -> Optional[str]:
+    return " ".join((tumor_type or "").strip().lower().split()) or None
+
+
+def fusion_oncogenicity_cache_key(parsed: ParsedFusionInput, tumor_type: Optional[str]) -> str:
+    fields = asdict(parsed)
+    fields.pop("raw", None)
+    payload = {
+        **fields,
+        "tumor_type": _normalize_tumor_type(tumor_type),
+        "rubric_version": RUBRIC_VERSION,
+        "prompt_version": FUSION_GFO_PROMPT_VERSION,
+    }
+    return "fusion_gfo:" + json.dumps(payload, sort_keys=True, default=str)
+
+
+def unscored(reason: str, warnings: Iterable[str] = ()) -> FusionOncogenicityClassification:
+    result = assemble_classification({}, scenario="unscored", unscored_reason=reason)
+    return result.model_copy(update={"warnings": [*result.warnings, *warnings]})
+
+
+def _knowledge_has_content(knowledge: Any) -> bool:
+    if not isinstance(knowledge, Mapping):
+        return False
+    return any(knowledge.get(key) for key in ("oncogenic", "therapies", "evidence", "diseases"))
+
+
+def detect_scenario(
+    evidence: FusionEvidenceResult,
+    partners: Mapping[str, Optional[FusionPartnerEvidenceResult]],
+    knowledge: Any,
+) -> tuple[FusionOncogenicityScenario, list[str]]:
+    """Scored when any partner or the pair has fusion precedent; qualitative only
+    when every lookup succeeded and found none. Ambiguity defaults to scored."""
+    pair_found = evidence.retrieval_status == "ok" and bool(evidence.retrieved_count or evidence.evidence_cards)
+    partner_found = any(result is not None and result.has_precedent for result in partners.values())
+    if pair_found or partner_found or _knowledge_has_content(knowledge):
+        return "scored", []
+    conclusive = (
+        evidence.retrieval_status == "ok"
+        and not evidence.partial
+        and all(result is not None for result in partners.values())
+    )
+    if conclusive:
+        return "qualitative", []
+    return "scored", [
+        "Scenario detection was ambiguous because an evidence lookup failed or was incomplete; "
+        "the fusion was scored with unknown criteria rather than assessed qualitatively."
+    ]
+
+
+def _render_card(card: EvidenceCard) -> list[str]:
+    publication_types = ", ".join(card.publication_types) or "unknown"
+    lines = [
+        f"- PMID {card.pmid}: {card.title}",
+        f"  Journal: {card.journal or 'unknown'}. Publication types: {publication_types}."
+        f" Preprint: {'yes' if card.is_preprint else 'no'}. ACGC evidence type: {card.evidence_type}.",
+    ]
+    text = (card.abstract or card.quote or "").strip()
+    if text:
+        lines.append(f"  Abstract: {text[:_ABSTRACT_CHARS]}")
+    return lines
+
+
+def _annotation_summary(annotation: Mapping[str, Any]) -> dict:
+    interface = annotation.get("interface") or {}
+    resolved = annotation.get("resolved") or {}
+
+    def side(key: str) -> dict:
+        partner = resolved.get(key) or {}
+        breakpoint = partner.get("breakpoint") or {}
+        return {
+            "gene": partner.get("gene"),
+            "transcript": partner.get("transcript"),
+            "breakpoint": breakpoint,
+            "chrom": (partner.get("structure") or {}).get("chrom"),
+            "strand": (partner.get("structure") or {}).get("strand"),
+        }
+
+    return {
+        "genome_build": resolved.get("genome_build"),
+        "five_prime": side("five"),
+        "three_prime": side("three"),
+        "frame_status": interface.get("frame_status"),
+        "five_last_aa": interface.get("five_last_aa"),
+        "three_first_aa": interface.get("three_first_aa"),
+        "domains": interface.get("domains") or [],
+        "warnings": annotation.get("warnings") or [],
+    }
+
+
+def build_prompt(
+    parsed: ParsedFusionInput,
+    tumor_type: Optional[str],
+    annotation: Mapping[str, Any],
+    evidence: FusionEvidenceResult,
+    partners: Mapping[str, Optional[FusionPartnerEvidenceResult]],
+    scenario: FusionOncogenicityScenario,
+) -> tuple[str, set[str]]:
+    """Return the user prompt and the PMIDs it supplies (the only citable ones)."""
+    allowed: set[str] = set()
+    lines = [
+        f"Fusion: {parsed.fusion} (5′ partner {parsed.five_gene}, 3′ partner {parsed.three_gene})",
+        f"Neoplasm under study: {tumor_type or 'not specified (criterion 6 must be unknown)'}",
+        "",
+        "## Fusion annotation (deterministic, from the fusion-annotation service)",
+        json.dumps(_annotation_summary(annotation), default=str)[:_KNOWLEDGE_CHARS * 2],
+        "",
+        f"## Exact-pair PubMed evidence (retrieval status: {evidence.retrieval_status};"
+        f" partial: {evidence.partial}; retained PMIDs: {evidence.retrieved_count})",
+    ]
+    if evidence.evidence_cards:
+        for card in evidence.evidence_cards:
+            allowed.add(card.pmid)
+            lines.extend(_render_card(card))
+    else:
+        lines.append("None retrieved.")
+    for gene, result in partners.items():
+        lines.extend(["", f"## {gene} fusion-partner precedent (PubMed, all tumor types)"])
+        if result is None:
+            lines.append("The lookup failed; precedent is unknown.")
+        elif not result.evidence_cards:
+            lines.append("No fusion precedent retrieved.")
+        else:
+            for card in result.evidence_cards:
+                allowed.add(card.pmid)
+                lines.extend(_render_card(card))
+    knowledge = annotation.get("knowledge")
+    lines.extend(["", "## CIViC knowledge (database source)"])
+    if _knowledge_has_content(knowledge):
+        text = json.dumps(knowledge, default=str)[:_KNOWLEDGE_CHARS]
+        allowed.update(_PMID_PATTERN.findall(text))
+        lines.append(text)
+    else:
+        lines.append("None.")
+    lines.append("")
+    if scenario == "qualitative":
+        lines.append(
+            "Neither partner has prior fusion precedent (Scenario 2): fill qualitative_assessment."
+        )
+    else:
+        lines.append("At least one partner has fusion precedent (Scenario 1): evaluate every criterion.")
+    return "\n".join(lines), allowed
+
+
+def _criteria_from_tool(
+    tool_input: Mapping[str, Any],
+    allowed_pmids: set[str],
+    tumor_type: Optional[str],
+    warnings: list[str],
+) -> list[FusionOncogenicityCriterion]:
+    criteria = []
+    dropped: set[str] = set()
+
+    def keep(pmids: Any) -> list[str]:
+        kept = []
+        for pmid in pmids if isinstance(pmids, list) else []:
+            pmid = str(pmid).strip().upper().removeprefix("PMID:").strip()
+            if pmid in allowed_pmids:
+                kept.append(pmid)
+            elif pmid:
+                dropped.add(pmid)
+        return list(dict.fromkeys(kept))
+
+    for number in LLM_CRITERIA:
+        raw = tool_input.get(f"criterion_{number}")
+        raw = raw if isinstance(raw, Mapping) else {}
+        outcome = raw.get("outcome")
+        rationale = str(raw.get("rationale") or "").strip() or "No rationale was returned."
+        if outcome not in RUBRIC_POINTS[number]:
+            if outcome is not None:
+                warnings.append(f"Criterion {number} outcome {outcome!r} is not in the rubric; recorded as unknown.")
+            outcome = "unknown"
+        if number == 6 and not tumor_type:
+            outcome = "unknown"
+            rationale = "No tumor type was supplied, so the neoplasm under study is unknown."
+        sources = []
+        for item in raw.get("evidence") or []:
+            if not isinstance(item, Mapping) or not str(item.get("text") or "").strip():
+                continue
+            source_type = item.get("source_type")
+            if source_type not in SOURCE_TYPES:
+                warnings.append(f"Criterion {number} evidence had an unknown source type; recorded as database.")
+                source_type = "database"
+            sources.append(
+                FusionOncogenicityEvidence(
+                    text=str(item["text"]).strip(), source_type=source_type, pmids=keep(item.get("pmids"))
+                )
+            )
+        pmids = list(dict.fromkeys([*keep(raw.get("pmids")), *(p for s in sources for p in s.pmids)]))
+        code, label = _CRITERIA[number]
+        criteria.append(
+            FusionOncogenicityCriterion(
+                number=number,
+                code=code,
+                label=label,
+                outcome=outcome,
+                points=RUBRIC_POINTS[number][outcome],
+                method="llm",
+                rationale=rationale,
+                evidence=[f"[{source.source_type}] {source.text}" for source in sources],
+                evidence_sources=sources,
+                pmids=pmids,
+            )
+        )
+    if dropped:
+        warnings.append(
+            "Dropped PMIDs the evidence did not supply: " + ", ".join(sorted(dropped)) + "."
+        )
+    return criteria
+
+
+def _prior_frames(
+    tool_input: Mapping[str, Any], parsed: ParsedFusionInput
+) -> dict[str, set[ReportedFrame]]:
+    raw = tool_input.get("prior_reported_frames")
+    raw = raw if isinstance(raw, Mapping) else {}
+    priors: dict[str, set[ReportedFrame]] = {}
+    for side, gene in (("five_prime", parsed.five_gene), ("three_prime", parsed.three_gene)):
+        values = raw.get(side) if isinstance(raw.get(side), list) else []
+        frames = {value for value in values if value in FRAME_VALUES}
+        if frames:
+            priors.setdefault(gene, set()).update(frames)
+    return priors
+
+
+def _qualitative_text(tool_input: Mapping[str, Any]) -> Optional[str]:
+    raw = tool_input.get("qualitative_assessment")
+    if not isinstance(raw, Mapping):
+        return None
+    labels = (
+        ("partner_roles", "Partner roles"),
+        ("frame_consistency", "Frame consistency"),
+        ("read_through", "Read-through"),
+        ("oncogenic_snvs_indels", "Oncogenic SNVs/indels"),
+        ("summary", "Summary"),
+    )
+    parts = [f"{label}: {str(raw[key]).strip()}" for key, label in labels if str(raw.get(key) or "").strip()]
+    return "\n".join(parts) or None
+
+
+async def _partner_precedent(
+    gene: str, tumor_type: Optional[str]
+) -> Optional[FusionPartnerEvidenceResult]:
+    try:
+        return await retrieve_fusion_partner_evidence(gene, tumor_type=tumor_type, agnostic=True)
+    except Exception:
+        logger.warning("Fusion-partner precedent lookup failed for %s", gene, exc_info=True)
+        return None
+
+
+async def _evaluate(
+    parsed: ParsedFusionInput,
+    tumor_type: Optional[str],
+    evidence: FusionEvidenceResult,
+) -> FusionOncogenicityClassification:
+    """Compute one classification. Raises _TransientOncogenicity (carrying a
+    fail-soft result) when the result rests on a transient failure."""
+    try:
+        annotation = await fetch_fusion_annotation(parsed)
+    except FusionAnnotationUnavailable as exc:
+        result = unscored(f"Fusion annotation is unavailable: {exc.reason}")
+        if exc.transient:
+            raise _TransientOncogenicity(result) from exc
+        return result
+
+    genes = list(dict.fromkeys([parsed.five_gene, parsed.three_gene]))
+    lookups = await asyncio.gather(*(_partner_precedent(gene, tumor_type) for gene in genes))
+    partners = dict(zip(genes, lookups))
+    transient = evidence.retrieval_status == "failed" or evidence.partial or any(r is None for r in lookups)
+
+    scenario, warnings = detect_scenario(evidence, partners, annotation.get("knowledge"))
+    prompt, allowed_pmids = build_prompt(parsed, tumor_type, annotation, evidence, partners, scenario)
+    try:
+        tool_input = await complete_with_tool(
+            model=settings.synthesis_model,
+            system=SYSTEM_PROMPT,
+            user=prompt,
+            tool=GFO_TOOL,
+            max_tokens=settings.fusion_gfo_max_tokens,
+            model_purpose="synthesis",
+        )
+    except Exception as exc:
+        logger.warning("GFO evidence evaluation failed for %s: %s", parsed.fusion, exc)
+        raise _TransientOncogenicity(
+            unscored(f"The evidence evaluation call failed: {exc}", warnings)
+        ) from exc
+    if not tool_input:
+        raise _TransientOncogenicity(unscored("The evidence evaluation returned no result.", warnings))
+
+    criteria = _criteria_from_tool(tool_input, allowed_pmids, tumor_type, warnings)
+    priors = _prior_frames(tool_input, parsed)
+    germline = tool_input.get("germline_or_normal_tissue")
+    germline = germline if isinstance(germline, Mapping) else {}
+    qualitative = _qualitative_text(tool_input)
+    unscored_reason = None
+    if germline.get("flag") is True:
+        scenario = "unscored"
+        reason = str(germline.get("reason") or "").strip() or "no reason given"
+        unscored_reason = f"Germline or normal-tissue fusion: {reason}"
+    elif scenario == "qualitative" and not qualitative:
+        warnings.append("The evidence evaluation returned no qualitative assessment.")
+        qualitative = "No qualitative assessment was returned for this fusion."
+    result = assemble_classification(
+        annotation,
+        pre_evaluated_criteria=criteria,
+        prior_frames_by_partner=priors,
+        scenario=scenario,
+        qualitative_assessment=qualitative if scenario == "qualitative" else None,
+        unscored_reason=unscored_reason,
+    )
+    result = result.model_copy(update={"warnings": [*result.warnings, *warnings]})
+    if transient:
+        raise _TransientOncogenicity(result)
+    return result
+
+
+async def classify_fusion_oncogenicity(
+    parsed: ParsedFusionInput,
+    tumor_type: Optional[str],
+    evidence: FusionEvidenceResult,
+    *,
+    force_refresh: bool = False,
+) -> FusionOncogenicityClassification:
+    """Return the GFO classification for one fusion. Never raises."""
+    if not settings.fusion_annotation_api_enabled or not settings.fusion_annotation_api_base_url.strip():
+        logger.warning("GFO scoring is enabled but the fusion-annotation API is not; %s is unscored.", parsed.fusion)
+        return unscored("GFO scoring requires the fusion-annotation API, which is not enabled.")
+    if evidence.retrieval_status == "skipped":
+        return unscored("An intergenic breakpoint has no gene partner, so the rubric does not apply.")
+
+    async def compute() -> dict:
+        return (await _evaluate(parsed, tumor_type, evidence)).model_dump()
+
+    try:
+        payload = await cached_call(
+            fusion_oncogenicity_cache_key(parsed, tumor_type),
+            compute,
+            ttl_seconds=settings.fusion_gfo_cache_ttl_seconds,
+            force_refresh=force_refresh,
+        )
+    except _TransientOncogenicity as exc:
+        return exc.result
+    except Exception as exc:
+        logger.exception("GFO scoring failed for %s", parsed.fusion)
+        return unscored(f"GFO scoring failed: {exc}")
+    return FusionOncogenicityClassification(**payload)

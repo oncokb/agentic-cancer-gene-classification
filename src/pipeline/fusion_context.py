@@ -273,6 +273,61 @@ def parsed_input_from_fields(
     )
 
 
+async def _post_annotation_batch(base_url: str, parsed_inputs: list[ParsedFusionInput]) -> object:
+    """POST parsed fusions to the fusion-annotation service's batch endpoint and
+    return the decoded JSON body. Raises httpx.HTTPError or ValueError."""
+    payload = {"fusions": [_batch_request_item(parsed) for parsed in parsed_inputs]}
+    async with httpx.AsyncClient(timeout=settings.fusion_annotation_api_timeout_seconds) as client:
+        response = await client.post(f"{base_url}/api/annotate/batch", json=payload)
+        response.raise_for_status()
+        return response.json()
+
+
+class FusionAnnotationUnavailable(Exception):
+    """The fusion-annotation service gave no usable annotation for a fusion.
+
+    `transient` is True for failures worth retrying later (network/HTTP errors,
+    malformed or truncated responses, per-item errors), which callers must not cache.
+    """
+
+    def __init__(self, reason: str, *, transient: bool) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.transient = transient
+
+
+async def fetch_fusion_annotation(parsed: ParsedFusionInput) -> dict:
+    """Return the raw fusion-annotation result for one fusion: `interface`,
+    `resolved` (including each partner's `structure`), `knowledge` and `warnings`.
+
+    Raises FusionAnnotationUnavailable when the integration is disabled
+    (transient=False) or the lookup fails (transient=True).
+    """
+    base_url = settings.fusion_annotation_api_base_url.strip().rstrip("/")
+    if not settings.fusion_annotation_api_enabled or not base_url:
+        raise FusionAnnotationUnavailable("The fusion-annotation API is not enabled.", transient=False)
+    try:
+        data = await _post_annotation_batch(base_url, [parsed])
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("fusion-annotation service lookup failed: %s", exc)
+        raise FusionAnnotationUnavailable(
+            f"fusion-annotation service lookup failed: {exc}", transient=True
+        ) from exc
+    results = data.get("results") if isinstance(data, dict) else None
+    if not isinstance(results, list) or not results or not isinstance(results[0], dict):
+        raise FusionAnnotationUnavailable(
+            "fusion-annotation service batch response did not include a result.", transient=True
+        )
+    item = results[0]
+    result = item.get("result")
+    if item.get("error") or not isinstance(result, dict):
+        raise FusionAnnotationUnavailable(
+            str(item.get("error") or "fusion-annotation service returned no annotation result."),
+            transient=True,
+        )
+    return result
+
+
 async def annotate_fusion_position_contexts(parsed_inputs: list[ParsedFusionInput]) -> list[FusionPositionContext]:
     """Return fusion-event context from already-parsed input plus optional
     fusion-annotation-service enrichment. Shared core for both the compact
@@ -286,12 +341,8 @@ async def annotate_fusion_position_contexts(parsed_inputs: list[ParsedFusionInpu
     if not settings.fusion_annotation_api_enabled or not base_url:
         return [input_position_context(parsed) for parsed in parsed_inputs]
 
-    payload = {"fusions": [_batch_request_item(parsed) for parsed in parsed_inputs]}
     try:
-        async with httpx.AsyncClient(timeout=settings.fusion_annotation_api_timeout_seconds) as client:
-            response = await client.post(f"{base_url}/api/annotate/batch", json=payload)
-            response.raise_for_status()
-            data = response.json()
+        data = await _post_annotation_batch(base_url, parsed_inputs)
     except (httpx.HTTPError, ValueError) as exc:
         logger.warning("fusion-annotation service lookup failed: %s", exc)
         return [

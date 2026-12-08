@@ -127,6 +127,7 @@ from src.pipeline.curation import (
 from src.pipeline.enrichment import enrich_gene_annotations
 from src.pipeline.feedback_citations import build_citation_check_section
 from src.pipeline.fusion_context import annotate_fusion_position_contexts, parsed_input_from_fields
+from src.pipeline.fusion_oncogenicity_evidence import classify_fusion_oncogenicity, unscored as unscored_oncogenicity
 from src.pipeline.literature import (
     pubmed_error_message, retrieve_fusion_evidence, retrieve_fusion_partner_evidence,
 )
@@ -969,6 +970,42 @@ async def _retrieve_fusion_evidence_input(
                 interpretation=pubmed_error_message(exc),
                 retrieval_status="failed",
             )
+
+
+async def _attach_fusion_oncogenicity(
+    item: FusionInput, result: FusionEvidenceResult, force_refresh: bool = False,
+) -> FusionEvidenceResult:
+    """Attach the experimental VICC GFO classification (flag-gated; a no-op when
+    settings.fusion_gfo_scoring_enabled is off). Never raises."""
+    if not settings.fusion_gfo_scoring_enabled:
+        return result
+    try:
+        parsed = parsed_input_from_fields(
+            result.fusion,
+            five_exon=item.five_exon,
+            three_exon=item.three_exon,
+            five_genomic=item.five_genomic,
+            three_genomic=item.three_genomic,
+            five_transcript=item.five_transcript,
+            three_transcript=item.three_transcript,
+        )
+    except ValueError as exc:
+        result.oncogenicity = unscored_oncogenicity(f"The fusion could not be parsed for scoring: {exc}")
+        return result
+    result.oncogenicity = await classify_fusion_oncogenicity(
+        parsed, item.tumor_type, result, force_refresh=force_refresh,
+    )
+    return result
+
+
+async def _retrieve_fusion_evidence_job_item(
+    item: FusionInput, semaphore: asyncio.Semaphore, force_refresh: bool = False,
+) -> FusionEvidenceResult:
+    result = await _retrieve_fusion_evidence_input(item, semaphore, force_refresh=force_refresh)
+    if not settings.fusion_gfo_scoring_enabled:
+        return result
+    async with semaphore:
+        return await _attach_fusion_oncogenicity(item, result, force_refresh=force_refresh)
 
 
 async def _include_inline_fusion_evidence(
@@ -2661,7 +2698,7 @@ async def create_fusion_evidence_job(
         try:
             semaphore = asyncio.Semaphore(max(1, settings.fusion_evidence_concurrency))
             tasks = [
-                asyncio.create_task(_retrieve_fusion_evidence_input(
+                asyncio.create_task(_retrieve_fusion_evidence_job_item(
                     item, semaphore, force_refresh=request.force_refresh,
                 ))
                 for item in fusion_inputs

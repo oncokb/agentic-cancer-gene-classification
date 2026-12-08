@@ -4,7 +4,17 @@ import re
 from datetime import date, datetime
 from typing import Any, Dict, List, Literal, Optional, Set
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, constr, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    SerializerFunctionWrapHandler,
+    constr,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 LocalBackend = Literal["claude-code", "codex", "antigravity"]
 AnnotationMode = Literal["full", "core"]
@@ -208,6 +218,21 @@ class FusionEvidenceResult(BaseModel):
     curation_version: Optional[int] = None
     curated_fields: List[str] = Field(default_factory=list)
     quality_flags: List["QualityFlag"] = Field(default_factory=list)
+    oncogenicity: Optional["FusionOncogenicityClassification"] = Field(
+        default=None,
+        description=(
+            "Experimental VICC GFO oncogenicity classification, present only when "
+            "FUSION_GFO_SCORING_ENABLED is on. Omitted from the payload otherwise."
+        ),
+    )
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_oncogenicity(self, handler: SerializerFunctionWrapHandler) -> Dict[str, Any]:
+        # Keep the payload byte-identical to the pre-GFO shape when scoring is off.
+        data = handler(self)
+        if isinstance(data, dict) and data.get("oncogenicity", ...) is None:
+            data.pop("oncogenicity")
+        return data
 
 
 class FusionPartnerEvidenceRequest(BaseModel):
@@ -920,6 +945,18 @@ FusionOncogenicityScenario = Literal["scored", "qualitative", "unscored"]
 FusionOncogenicityClass = Literal["Oncogenic", "Likely oncogenic", "VUS", "Likely benign", "Benign"]
 
 
+FusionOncogenicitySourceType = Literal["peer-reviewed publication", "case report", "database", "preprint"]
+
+
+class FusionOncogenicityEvidence(BaseModel):
+    """One evidence statement behind a criterion, tagged with its source type so
+    the UI can weight database-only evidence (VICC GFO slide 34 caveats)."""
+
+    text: str
+    source_type: FusionOncogenicitySourceType
+    pmids: list[str] = Field(default_factory=list)
+
+
 class FusionOncogenicityCriterion(BaseModel):
     number: int = Field(ge=1, le=8)
     code: str
@@ -930,6 +967,7 @@ class FusionOncogenicityCriterion(BaseModel):
     method: Literal["deterministic", "evidence", "llm"]
     rationale: str
     evidence: list[str] = Field(default_factory=list)
+    evidence_sources: list[FusionOncogenicityEvidence] = Field(default_factory=list)
     pmids: list[str] = Field(default_factory=list)
     inputs: dict[str, Any] = Field(default_factory=dict)
 
