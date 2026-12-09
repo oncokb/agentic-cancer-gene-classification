@@ -400,11 +400,63 @@ async function testFusionEvidencePollWhileRunningKeepsExportLocked() {
   assert.strictEqual(elements.exportButton.disabled, false, "export unlocks when the job completes");
 }
 
+async function testStalledBackgroundJobsNeverLockGeneExports() {
+  const POLLS = 120;
+  let polls = 0;
+  let stalled;
+  const reachedStall = new Promise((resolve) => { stalled = resolve; });
+  const json = (body) => Promise.resolve({ ok: true, json: async () => body });
+  const fetchImpl = (url, options) => {
+    if (options?.method === "POST") return json({ status_url: "/v1/fusion-evidence/jobs/1" });
+    polls += 1;
+    if (polls > POLLS) {
+      stalled();
+      return new Promise(() => {}); // then the status request never resolves
+    }
+    return json({ status: "running", fusions_completed: 0, fusions_total: 1,
+      fusion_evidence: [item(FIXTURES.scored)] });
+  };
+  const sandbox = loadApp({ fetchImpl });
+  const { elements, state } = sandbox;
+  sandbox.sleep = () => Promise.resolve();
+  sandbox.bindEvents();
+  const changeFormat = (value) => {
+    elements.exportFormat.value = value;
+    (elements.exportFormat._listeners.get("change") || []).forEach((handler) => handler({ type: "change" }));
+  };
+  const result = { run_id: "with-genes", annotations: [{ gene: "RB1" }], genes_annotated: 1, fusion_evidence: [] };
+  state.currentResult = result;
+  state.canModifyRun = true;
+  sandbox.renderAnnotationResult(result);
+  assert.strictEqual(state.resultsViewMode, "results");
+  sandbox.startFusionEvidenceJob([{ fusion: "ZNF708::RB1" }], "with-genes");
+  await reachedStall;
+  assert.ok(polls > 100, `polled ${polls} times`);
+  assert.strictEqual(state.fusionEvidenceStatus, "running", "the fusion-evidence job is stalled");
+  for (const format of ["csv", "json", "pdf"]) {
+    changeFormat(format);
+    assert.strictEqual(elements.exportButton.disabled, false, `gene ${format} stays enabled on the Results tab`);
+  }
+  // Only the fusion-evidence CSV/JSON export on the Fusion tab is locked.
+  sandbox.switchResultsView("fusion");
+  for (const [format, disabled] of [["csv", true], ["json", true], ["pdf", false]]) {
+    changeFormat(format);
+    assert.strictEqual(elements.exportButton.disabled, disabled, `fusion tab ${format}`);
+  }
+  sandbox.switchResultsView("results");
+  changeFormat("csv");
+  assert.strictEqual(elements.exportButton.disabled, false);
+  // A running annotation retry locks no export either.
+  state.annotationRetryStatus = "running";
+  sandbox.updateExportState();
+  assert.strictEqual(elements.exportButton.disabled, false, "annotation retry does not lock the gene export");
+}
+
 const tests = [testScoredZnf708Rb1, testReadThroughProvisionalNote, testQualitativeOnly, testUnscoredWithReason,
   testModelClaimNotScored, testAbsentResultLeavesDomUnchanged, testXssRenderedInertly, testExportColumns,
   testCsvExportUsesFusionTab, testCsvFormulaInjectionNeutralized, testExportButtonForFusionOnlyResults,
   testExportButtonDownloadsFusionCsv, testGfoPmidLinksValidated, testFormatChangeDuringPendingRerunKeepsExportLocked,
-  testFusionEvidencePollWhileRunningKeepsExportLocked];
+  testFusionEvidencePollWhileRunningKeepsExportLocked, testStalledBackgroundJobsNeverLockGeneExports];
 (async () => {
   for (const test of tests) {
     await test();

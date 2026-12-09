@@ -955,24 +955,34 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-// True while any annotation run/rerun, fusion-evidence job (including a
-// single-fusion re-run or retry) or annotation retry is running or pending.
-// updateExportState consults it on every call, so no caller (tab switch,
-// format change, polling render) can unlock Export mid-job.
-function exportJobPending() {
-  return Boolean(state.isRunning)
-    || state.fusionEvidenceStatus === "running"
-    || state.annotationRetryStatus === "running";
+// Export locks, one predicate per export kind; updateExportState consults
+// them on every call, so no caller (tab switch, format change, polling
+// render) can unlock an export mid-job.
+// An annotation run/rerun locks every export (as before GFO).
+function annotationRunPending() {
+  return Boolean(state.isRunning);
+}
+
+// A background fusion-evidence job, single-fusion re-run or retry locks only
+// the fusion-evidence CSV/JSON export on the Fusion evidence tab, whose data
+// is partial while it runs. Gene CSV/JSON/PDF are never locked by it, so a
+// stalled job cannot block them.
+function fusionEvidenceExportPending() {
+  return state.fusionEvidenceStatus === "running";
 }
 
 function updateExportState({ annotationExportDisabled = false } = {}) {
   const isBenchmark = state.currentView === "benchmark";
   const hasAnnotationExport = Boolean(state.currentResult?.annotations?.length);
-  // Fusion-only results (no gene annotations) still export from the Fusion
-  // evidence tab: CSV writes fusion_evidence.csv, JSON the whole result.
-  const hasFusionExport = state.resultsViewMode === "fusion"
-    && Boolean(state.currentResult?.fusion_evidence?.length)
+  // On the Fusion evidence tab, CSV writes fusion_evidence.csv and JSON the
+  // whole result (including fusion evidence); both work for fusion-only
+  // results. PDF there is the gene PDF.
+  const isFusionExport = state.resultsViewMode === "fusion"
     && ["csv", "json"].includes(elements.exportFormat.value);
+  const hasFusionRows = Boolean(state.currentResult?.fusion_evidence?.length);
+  const canExport = isFusionExport
+    ? (hasFusionRows || hasAnnotationExport) && !fusionEvidenceExportPending()
+    : hasAnnotationExport;
   const hasBenchmarkExport = Boolean(state.currentBenchmark);
   const csvOption = elements.exportFormat.querySelector('option[value="csv"]');
 
@@ -983,7 +993,7 @@ function updateExportState({ annotationExportDisabled = false } = {}) {
 
   elements.exportButton.disabled = isBenchmark
     ? !hasBenchmarkExport
-    : annotationExportDisabled === true || exportJobPending() || !(hasAnnotationExport || hasFusionExport);
+    : annotationExportDisabled === true || annotationRunPending() || !canExport;
 }
 
 function renderLoadingState(message) {
