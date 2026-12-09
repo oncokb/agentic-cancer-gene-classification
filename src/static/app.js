@@ -971,18 +971,35 @@ function fusionEvidenceExportPending() {
   return state.fusionEvidenceStatus === "running";
 }
 
+// The file an annotation-result export of `format` would write right now:
+// "fusion-csv" | "fusion-json" | "gene-csv" | "gene-json" | "gene-pdf" | null.
+// The ONE rule shared by updateExportState (the lock) and exportSelectedFormat
+// / exportCsv (the download), so the lock always applies to the file written.
+// On the Fusion evidence tab with fusion rows, CSV writes fusion_evidence.csv
+// and JSON the whole result with its fusion evidence; otherwise CSV/JSON/PDF
+// are the gene exports, which need gene annotations.
+function exportTarget(rawFormat) {
+  // The format <select> always holds csv/json/pdf; anything else is read as
+  // its default first option, JSON (as the lock treated it before).
+  const format = ["csv", "json", "pdf"].includes(rawFormat) ? rawFormat : "json";
+  const result = state.currentResult;
+  if (!result) return null;
+  const hasFusionRows = Boolean(result.fusion_evidence?.length);
+  const hasGenes = Boolean(result.annotations?.length);
+  const fusionTab = state.resultsViewMode === "fusion" && hasFusionRows;
+  if (format === "csv") return fusionTab ? "fusion-csv" : hasGenes ? "gene-csv" : null;
+  if (format === "json") return fusionTab ? "fusion-json" : hasGenes ? "gene-json" : null;
+  return hasGenes ? "gene-pdf" : null;
+}
+
+function exportTargetLocked(target) {
+  if (annotationRunPending()) return true;
+  return String(target).startsWith("fusion-") && fusionEvidenceExportPending();
+}
+
 function updateExportState({ annotationExportDisabled = false } = {}) {
   const isBenchmark = state.currentView === "benchmark";
-  const hasAnnotationExport = Boolean(state.currentResult?.annotations?.length);
-  // On the Fusion evidence tab, CSV writes fusion_evidence.csv and JSON the
-  // whole result (including fusion evidence); both work for fusion-only
-  // results. PDF there is the gene PDF.
-  const isFusionExport = state.resultsViewMode === "fusion"
-    && ["csv", "json"].includes(elements.exportFormat.value);
-  const hasFusionRows = Boolean(state.currentResult?.fusion_evidence?.length);
-  const canExport = isFusionExport
-    ? (hasFusionRows || hasAnnotationExport) && !fusionEvidenceExportPending()
-    : hasAnnotationExport;
+  const target = exportTarget(elements.exportFormat.value);
   const hasBenchmarkExport = Boolean(state.currentBenchmark);
   const csvOption = elements.exportFormat.querySelector('option[value="csv"]');
 
@@ -993,7 +1010,7 @@ function updateExportState({ annotationExportDisabled = false } = {}) {
 
   elements.exportButton.disabled = isBenchmark
     ? !hasBenchmarkExport
-    : annotationExportDisabled === true || annotationRunPending() || !canExport;
+    : annotationExportDisabled === true || !target || exportTargetLocked(target);
 }
 
 function renderLoadingState(message) {
@@ -4986,14 +5003,13 @@ function downloadBlob(blob, filename) {
   URL.revokeObjectURL(url);
 }
 
-async function exportCsv() {
-  const fusionEvidence = state.currentResult?.fusion_evidence || [];
-  if (state.resultsViewMode === "fusion" && fusionEvidence.length) {
-    const blob = new Blob([fusionEvidenceToCsv(fusionEvidence)], { type: "text/csv;charset=utf-8" });
+async function exportCsv(target = exportTarget("csv")) {
+  if (target === "fusion-csv") {
+    const blob = new Blob([fusionEvidenceToCsv(state.currentResult.fusion_evidence)], { type: "text/csv;charset=utf-8" });
     downloadBlob(blob, "fusion_evidence.csv");
     return;
   }
-  if (!state.currentResult?.annotations?.length) return;
+  if (target !== "gene-csv") return;
   const blob = new Blob([annotationResultToCsv(state.currentResult)], {
     type: "text/csv;charset=utf-8",
   });
@@ -5019,6 +5035,12 @@ function exportPdf() {
 
 async function exportSelectedFormat() {
   const format = elements.exportFormat.value;
+  let target = null;
+  if (state.currentView !== "benchmark") {
+    // Same target and lock as the Export button (updateExportState).
+    target = exportTarget(format);
+    if (!target || exportTargetLocked(target)) return;
+  }
   if (format === "json") {
     exportJson();
     return;
@@ -5027,7 +5049,7 @@ async function exportSelectedFormat() {
     if (state.currentView === "benchmark") {
       throw new Error("CSV export is available for annotation results only.");
     }
-    await exportCsv();
+    await exportCsv(target);
     return;
   }
   if (format === "pdf") {

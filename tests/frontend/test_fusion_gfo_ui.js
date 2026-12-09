@@ -452,11 +452,74 @@ async function testStalledBackgroundJobsNeverLockGeneExports() {
   assert.strictEqual(elements.exportButton.disabled, false, "annotation retry does not lock the gene export");
 }
 
+async function testLockFollowsTheFileActuallyWritten() {
+  const responses = [];
+  const sandbox = loadApp({ fetchImpl: () => new Promise((resolve) => responses.push(resolve)) });
+  const { elements, state } = sandbox;
+  let wake;
+  sandbox.sleep = () => new Promise((resolve) => { wake = resolve; });
+  const downloads = [];
+  sandbox.downloadBlob = (blob, name) => downloads.push(name);
+  sandbox.Blob = class { constructor(parts) { this.text = parts.join(""); } };
+  sandbox.bindEvents();
+  const changeFormat = (value) => {
+    elements.exportFormat.value = value;
+    (elements.exportFormat._listeners.get("change") || []).forEach((handler) => handler({ type: "change" }));
+  };
+  const json = (body) => ({ ok: true, json: async () => body });
+  const result = { run_id: "genes", annotations: [{ gene: "RB1" }], genes_annotated: 1, fusion_evidence: [] };
+  state.currentResult = result;
+  sandbox.renderAnnotationResult(result);
+  sandbox.startFusionEvidenceJob([{ fusion: "ZNF708::RB1" }], "genes");
+  await flush();
+  assert.strictEqual(state.fusionEvidenceStatus, "running", "the fusion job is pending");
+  sandbox.switchResultsView("fusion");
+  assert.strictEqual(state.resultsViewMode, "fusion");
+  assert.strictEqual(state.currentResult.fusion_evidence.length, 0);
+  // Zero fusion rows: CSV on the Fusion tab writes the gene CSV, which no background job locks.
+  changeFormat("csv");
+  assert.strictEqual(sandbox.exportTarget("csv"), "gene-csv");
+  assert.strictEqual(elements.exportButton.disabled, false);
+  await sandbox.exportSelectedFormat();
+  assert.deepStrictEqual(downloads, ["annotation_results.csv"]);
+  changeFormat("json");
+  assert.strictEqual(sandbox.exportTarget("json"), "gene-json");
+  assert.strictEqual(elements.exportButton.disabled, false);
+  // A fusion row arrives while the job is still running: CSV/JSON now write
+  // partial fusion data, so both lock, and the handler writes nothing.
+  responses.shift()(json({ status_url: "/v1/fusion-evidence/jobs/1" }));
+  await flush();
+  responses.shift()(json({ status: "running", fusions_completed: 1, fusions_total: 2,
+    fusion_evidence: [item(FIXTURES.scored)] }));
+  await flush();
+  assert.strictEqual(state.currentResult.fusion_evidence.length, 1);
+  assert.strictEqual(sandbox.exportTarget("json"), "fusion-json");
+  assert.strictEqual(elements.exportButton.disabled, true, "fusion JSON locked while running");
+  changeFormat("csv");
+  assert.strictEqual(sandbox.exportTarget("csv"), "fusion-csv");
+  assert.strictEqual(elements.exportButton.disabled, true, "fusion CSV locked while running");
+  await sandbox.exportSelectedFormat();
+  assert.deepStrictEqual(downloads, ["annotation_results.csv"], "a locked target is never written");
+  changeFormat("pdf");
+  assert.strictEqual(elements.exportButton.disabled, false, "the gene PDF stays available");
+  // Completion unlocks the fusion export.
+  wake();
+  await flush();
+  responses.shift()(json({ status: "complete", fusion_evidence: [item(FIXTURES.scored)] }));
+  await flush();
+  await flush();
+  changeFormat("csv");
+  assert.strictEqual(elements.exportButton.disabled, false);
+  await sandbox.exportSelectedFormat();
+  assert.deepStrictEqual(downloads, ["annotation_results.csv", "fusion_evidence.csv"]);
+}
+
 const tests = [testScoredZnf708Rb1, testReadThroughProvisionalNote, testQualitativeOnly, testUnscoredWithReason,
   testModelClaimNotScored, testAbsentResultLeavesDomUnchanged, testXssRenderedInertly, testExportColumns,
   testCsvExportUsesFusionTab, testCsvFormulaInjectionNeutralized, testExportButtonForFusionOnlyResults,
   testExportButtonDownloadsFusionCsv, testGfoPmidLinksValidated, testFormatChangeDuringPendingRerunKeepsExportLocked,
-  testFusionEvidencePollWhileRunningKeepsExportLocked, testStalledBackgroundJobsNeverLockGeneExports];
+  testFusionEvidencePollWhileRunningKeepsExportLocked, testStalledBackgroundJobsNeverLockGeneExports,
+  testLockFollowsTheFileActuallyWritten];
 (async () => {
   for (const test of tests) {
     await test();
