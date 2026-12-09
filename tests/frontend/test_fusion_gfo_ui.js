@@ -1,0 +1,226 @@
+"use strict";
+
+// VICC GFO fusion oncogenicity UI: class badge, criteria table, C5/C7 detail,
+// model_claim, warnings, and the fusion-evidence CSV gfo_* columns. Fixtures in
+// fixtures/gfo_classifications.json are validated against the Pydantic model by
+// tests/test_frontend_fusion_gfo_ui.py, so they carry only real schema fields.
+const assert = require("assert");
+const fs = require("fs");
+const path = require("path");
+const { loadApp } = require("./openevidence_gate_harness");
+
+const FIXTURES = JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures", "gfo_classifications.json"), "utf8"));
+const XSS = '<img src=x onerror="bad()">';
+const NOTE = "Adjacency cutoff is provisional — the VICC panel has not defined 'adjacent'.";
+
+const walk = (root) => [root, ...root.children.flatMap(walk)];
+const hasClass = (node, name) => String(node.className).split(" ").includes(name);
+const allText = (node) => node.textContent + " " + node.children.map(allText).join(" ");
+const byClass = (root, name) => walk(root).filter((node) => hasClass(node, name));
+const clone = (value) => JSON.parse(JSON.stringify(value));
+const shape = (node) => ({
+  tag: node.tagName, cls: node.className, text: node.textContent, children: node.children.map(shape),
+});
+
+function item(oncogenicity) {
+  const base = {
+    fusion: "ZNF708::RB1", tumor_type: "Retinoblastoma", literature_scope: "requested_tumor",
+    pmids: ["11111111"], requested_tumor_pmids: ["11111111"], interpretation: "Exploratory.",
+  };
+  if (oncogenicity !== undefined) base.oncogenicity = clone(oncogenicity);
+  return base;
+}
+
+function card(oncogenicity) {
+  const sandbox = loadApp({ fetchImpl: async () => ({ ok: false }) });
+  return { sandbox, card: sandbox.renderFusionEvidenceCard(item(oncogenicity)) };
+}
+
+function rows(root) {
+  return byClass(root, "fusion-gfo-criterion").map((row) => ({
+    name: allText(row.children[0]).replace(/\s+/g, " ").trim(),
+    outcome: row.children[1].textContent,
+    points: row.children[2].textContent,
+    row,
+  }));
+}
+
+function testScoredZnf708Rb1() {
+  const { card: root } = card(FIXTURES.scored);
+  const [badge] = byClass(root, "fusion-gfo-badge");
+  assert.strictEqual(badge.textContent, "Likely oncogenic · 6 pts");
+  assert.ok(hasClass(badge, "gfo-class-likely-oncogenic"));
+  const [version] = byClass(root, "fusion-gfo-rubric");
+  assert.ok(version.textContent.includes("vicc-gfo-draft-2026-12-04"));
+  assert.ok(version.title.includes("vicc-gfo-draft-2026-12-04"));
+  assert.ok(!allText(root).toLowerCase().includes("confidence"), "the GFO rubric defines no confidence");
+  const table = rows(root);
+  assert.deepStrictEqual(table.map((r) => r.name.slice(0, 3).trim()), ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8"]);
+  assert.deepStrictEqual(table.map((r) => r.points), ["+1", "+1", "+1", "+1", "+1", "+1", "0", "0"]);
+  assert.strictEqual(table[0].name, "C1 Genes previously described in fusions");
+  assert.strictEqual(table[0].outcome, "partner multiple publications");
+  // Reuses the "Score derivation" <details> pattern.
+  const [details] = byClass(root, "clinical-actionability-breakdown");
+  assert.strictEqual(details.tagName, "details");
+  assert.ok(details.children[0].textContent.startsWith("Score derivation"));
+  // Evidence with source type, PMIDs as PubMed links, CIViC IDs.
+  const c1 = table[0].row;
+  assert.ok(allText(c1).includes("peer-reviewed"));
+  const links = walk(c1).filter((node) => node.tagName === "a");
+  assert.deepStrictEqual(links.map((a) => a.textContent), ["11111111", "22222222"]);
+  assert.strictEqual(links[0].href, "https://pubmed.ncbi.nlm.nih.gov/11111111/");
+  assert.ok(allText(c1).includes("CIViC: civic:123"));
+  assert.ok(allText(table[1].row).includes("case report"));
+  assert.ok(allText(table[2].row).includes("database"));
+  assert.ok(byClass(table[3].row, "preprint").length, "preprint source type uses the preprint badge");
+  // C5: observed frame vs previously reported frames.
+  const frame = allText(table[4].row);
+  assert.ok(frame.includes("Observed frame: in-frame"));
+  assert.ok(frame.includes("Compared against previously reported frame(s): RB1: in-frame"));
+  // Warnings listed under the table.
+  const [warnings] = byClass(root, "fusion-gfo-warnings");
+  assert.ok(allText(warnings).includes("PubMed responses accepted as incomplete after retries."));
+  const section = byClass(root, "fusion-gfo")[0];
+  assert.ok(section.children.indexOf(warnings) > section.children.indexOf(details));
+}
+
+function testReadThroughProvisionalNote() {
+  for (const [name, distance, decayed, strict] of [
+    ["scored", "unavailable", null, null],
+    ["readthrough_decay", "300,000 bp", "−2.83", "0"],
+  ]) {
+    const { card: root } = card(FIXTURES[name]);
+    const c7 = rows(root)[6];
+    const text = allText(c7.row);
+    assert.ok(text.includes(NOTE), name);
+    assert.strictEqual(byClass(c7.row, "fusion-gfo-provisional-note")[0].textContent, NOTE);
+    assert.ok(text.includes(`Distance between genes: ${distance}`), name);
+    assert.ok(text.includes("Adjacency cutoff used: 200,000 bp"), name);
+    if (decayed) {
+      assert.strictEqual(c7.points, "−2.83");
+      assert.ok(text.includes(`Decayed points: ${decayed} · strict-rubric value: ${strict}`));
+      assert.strictEqual(byClass(root, "fusion-gfo-badge")[0].textContent, "VUS · 3.17 pts");
+      assert.ok(hasClass(byClass(root, "fusion-gfo-badge")[0], "gfo-class-vus"));
+    }
+  }
+}
+
+function testQualitativeOnly() {
+  const { card: root } = card(FIXTURES.qualitative);
+  const [badge] = byClass(root, "fusion-gfo-badge");
+  assert.strictEqual(badge.textContent,
+    "Qualitative assessment — no class (neither partner previously described in fusions)");
+  const text = allText(root);
+  assert.ok(text.includes(FIXTURES.qualitative.qualitative_assessment));
+  for (const cls of ["Oncogenic", "Likely oncogenic", "VUS", "Likely benign", "Benign"]) {
+    assert.ok(!byClass(root, `gfo-class-${cls.toLowerCase().replace(/ /g, "-")}`).length);
+  }
+  assert.ok(!/\d+ pts?\b/.test(text), "no total is shown");
+  assert.ok(rows(root).every((r) => r.points === "—"), "points are not shown as scored");
+}
+
+function testUnscoredWithReason() {
+  const { card: root } = card(FIXTURES.unscored);
+  assert.strictEqual(byClass(root, "fusion-gfo-badge")[0].textContent, "Not scored");
+  assert.strictEqual(byClass(root, "fusion-gfo-unscored-reason")[0].textContent,
+    `Reason: ${FIXTURES.unscored.unscored_reason}`);
+  assert.ok(!/\d+ pts?\b/.test(allText(root)));
+  assert.ok(allText(byClass(root, "fusion-gfo-warnings")[0]).includes("Evidence gaps: Genes previously described in fusions"));
+}
+
+function testModelClaimNotScored() {
+  const { card: root } = card(FIXTURES.model_claim);
+  const c1 = rows(root)[0];
+  assert.strictEqual(c1.outcome, "unknown");
+  assert.strictEqual(c1.points, "0");
+  const [claim] = byClass(c1.row, "fusion-gfo-model-claim");
+  assert.ok(claim, "model claim is rendered in its de-emphasised box");
+  assert.strictEqual(claim.children[0].textContent,
+    "Model suggested: pair multiple publications (not scored — evidence lookup failed)");
+  assert.ok(allText(claim).includes("Model thinks the pair is well described."));
+  // Never looks like scored points: no points styling and no link pills inside the claim.
+  assert.ok(!walk(claim).some((node) => hasClass(node, "fusion-gfo-points") || node.tagName === "a"));
+  assert.ok(!allText(claim).includes("+2"));
+  assert.strictEqual(byClass(root, "fusion-gfo-badge")[0].textContent, "VUS · 5 pts");
+}
+
+function testAbsentResultLeavesDomUnchanged() {
+  const plain = shape(card(undefined).card);
+  assert.deepStrictEqual(shape(card(null).card), plain);
+  assert.ok(!walk(card(undefined).card).some((node) => String(node.className).includes("fusion-gfo")));
+  // With a result, the only difference is the one added GFO section.
+  const scored = card(FIXTURES.scored).card;
+  const withoutGfo = { ...shape(scored), children: shape(scored).children.filter((c) => c.cls !== "fusion-gfo") };
+  assert.deepStrictEqual(withoutGfo, plain);
+  assert.strictEqual(scored.children.length, plain.children.length + 1);
+}
+
+function testXssRenderedInertly() {
+  const { card: root } = card(FIXTURES.xss);
+  const text = allText(root);
+  assert.ok(text.includes(XSS), "the hostile string is shown as text");
+  assert.ok(walk(root).every((node) => node.innerHTML === ""), "no innerHTML anywhere in the card");
+  assert.ok(!walk(root).some((node) => node.tagName === "img"));
+}
+
+function parseCsv(text) {
+  return text.split("\n").map((line) => line.split(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/)
+    .map((cell) => cell.replace(/^"|"$/g, "").replace(/""/g, '"')));
+}
+
+function testExportColumns() {
+  const sandbox = loadApp({ fetchImpl: async () => ({ ok: false }) });
+  const items = [item(FIXTURES.scored), item(undefined), item(FIXTURES.unscored), item(FIXTURES.qualitative),
+    item(FIXTURES.readthrough_decay)];
+  const [header, scored, absent, unscored, qualitative, decay] = parseCsv(sandbox.fusionEvidenceToCsv(items));
+  const gfo = ["gfo_status", "gfo_class", "gfo_total_points", "gfo_rubric_version", "gfo_criteria", "gfo_warnings"];
+  assert.deepStrictEqual(header.slice(-6), gfo);
+  assert.deepStrictEqual(header.slice(0, 3), ["fusion", "input", "tumor_type"]);
+  const col = (row, name) => row[header.indexOf(name)];
+  assert.strictEqual(col(scored, "gfo_status"), "scored");
+  assert.strictEqual(col(scored, "gfo_class"), "Likely oncogenic");
+  assert.strictEqual(col(scored, "gfo_total_points"), "6");
+  assert.strictEqual(col(scored, "gfo_rubric_version"), FIXTURES.scored.rubric_version);
+  assert.strictEqual(col(scored, "gfo_criteria"), "C1:+1;C2:+1;C3:+1;C4:+1;C5:+1;C6:+1;C7:0;C8:0");
+  assert.strictEqual(col(scored, "gfo_warnings"), "PubMed responses accepted as incomplete after retries.");
+  assert.strictEqual(col(decay, "gfo_criteria"), "C1:+1;C2:+1;C3:+1;C4:+1;C5:+1;C6:+1;C7:-2.83;C8:0");
+  assert.strictEqual(col(decay, "gfo_total_points"), "3.17");
+  gfo.forEach((name) => assert.strictEqual(col(absent, name), "", `${name} is empty when absent`));
+  assert.strictEqual(col(absent, "fusion"), "ZNF708::RB1");
+  assert.strictEqual(col(unscored, "gfo_status"), "unscored");
+  assert.strictEqual(col(unscored, "gfo_class"), "");
+  assert.strictEqual(col(unscored, "gfo_total_points"), "");
+  assert.ok(col(unscored, "gfo_warnings").startsWith("Not scored: Germline"));
+  assert.strictEqual(col(qualitative, "gfo_status"), "qualitative");
+  assert.strictEqual(col(qualitative, "gfo_class"), "");
+  assert.strictEqual(col(qualitative, "gfo_criteria"), "");
+  // The gene-level annotation CSV keeps its existing columns.
+  assert.ok(!sandbox.annotationResultToCsv({ annotations: [] }).includes("gfo_"));
+}
+
+async function testCsvExportUsesFusionTab() {
+  const sandbox = loadApp({ fetchImpl: async () => ({ ok: false }) });
+  const downloads = [];
+  sandbox.downloadBlob = (blob, name) => downloads.push(name);
+  sandbox.Blob = class { constructor(parts) { this.text = parts.join(""); } };
+  sandbox.state.currentResult = { annotations: [{ gene: "RB1" }], fusion_evidence: [item(FIXTURES.scored)] };
+  sandbox.state.resultsViewMode = "fusion";
+  await sandbox.exportCsv();
+  sandbox.state.resultsViewMode = "results";
+  await sandbox.exportCsv();
+  assert.deepStrictEqual(downloads, ["fusion_evidence.csv", "annotation_results.csv"]);
+}
+
+const tests = [testScoredZnf708Rb1, testReadThroughProvisionalNote, testQualitativeOnly, testUnscoredWithReason,
+  testModelClaimNotScored, testAbsentResultLeavesDomUnchanged, testXssRenderedInertly, testExportColumns,
+  testCsvExportUsesFusionTab];
+(async () => {
+  for (const test of tests) {
+    await test();
+    console.log(`PASS ${test.name}`);
+  }
+  console.log(`${tests.length} GFO frontend test functions passed`);
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});

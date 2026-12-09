@@ -3220,3 +3220,145 @@ body.api-keys-body {
   box-sizing: border-box;
   margin-top: 4px;
 }
+
+/* VICC GFO fusion oncogenicity classification on fusion-evidence cards.
+   Class colours follow the GFO slide bar: Benign dark green → Oncogenic red. */
+.fusion-gfo {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+
+.fusion-gfo-title {
+  margin: 0;
+  font-size: 13px;
+}
+
+.fusion-gfo-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.fusion-gfo-rubric {
+  font-size: 11px;
+}
+
+.review-badge.gfo-class-benign {
+  border-color: #1b5e20;
+  background: #1b5e20;
+  color: #fff;
+}
+
+.review-badge.gfo-class-likely-benign {
+  border-color: #8bc34a;
+  background: #dcedc8;
+  color: #33691e;
+}
+
+.review-badge.gfo-class-vus {
+  border-color: #e0c341;
+  background: #fff3bf;
+  color: #6b5600;
+}
+
+.review-badge.gfo-class-likely-oncogenic {
+  border-color: #f08c2e;
+  background: #ffe2c4;
+  color: #8a4300;
+}
+
+.review-badge.gfo-class-oncogenic {
+  border-color: #c62828;
+  background: #c62828;
+  color: #fff;
+}
+
+.review-badge.gfo-qualitative,
+.review-badge.gfo-unscored {
+  white-space: normal;
+}
+
+.fusion-gfo-qualitative,
+.fusion-gfo-unscored-reason {
+  margin: 0;
+  line-height: 1.45;
+}
+
+.fusion-gfo-table-wrap {
+  overflow-x: auto;
+  margin-top: 8px;
+}
+
+.fusion-gfo-criteria {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.fusion-gfo-criteria th,
+.fusion-gfo-criteria td {
+  border-bottom: 1px solid var(--line);
+  padding: 6px;
+  text-align: left;
+  vertical-align: top;
+}
+
+.fusion-gfo-points {
+  font-weight: 800;
+  white-space: nowrap;
+}
+
+.fusion-gfo-points.positive {
+  color: var(--ok);
+}
+
+.fusion-gfo-points.negative {
+  color: var(--danger);
+}
+
+.fusion-gfo-evidence-list {
+  margin: 0;
+  padding-left: 16px;
+}
+
+.fusion-gfo-source {
+  margin-right: 4px;
+  min-height: 18px;
+  font-size: 11px;
+}
+
+.fusion-gfo-detail {
+  margin-top: 6px;
+  color: var(--muted);
+}
+
+.fusion-gfo-provisional-note {
+  margin: 4px 0 0;
+  font-style: italic;
+  color: #7c5a00;
+}
+
+/* A model claim was NOT scored: keep it visually quiet so it never reads as points. */
+.fusion-gfo-model-claim {
+  margin-top: 6px;
+  border: 1px dashed var(--line);
+  border-radius: 6px;
+  padding: 6px;
+  color: var(--muted);
+  font-style: italic;
+  opacity: 0.85;
+}
+
+.fusion-gfo-model-claim-label {
+  font-weight: 700;
+}
+
+.fusion-gfo-warnings ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  color: #7c5a00;
+}
