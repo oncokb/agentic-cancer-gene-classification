@@ -240,6 +240,14 @@ function testCsvFormulaInjectionNeutralized() {
     assert.strictEqual(col(r, "gfo_warnings"), `'${prefix}HYPERLINK("http://evil")`);
     r.forEach((cell) => assert.ok(!/^[=+\-@\t\r]/.test(cell) || /^[-+]?\d+(\.\d+)?$/.test(cell), cell));
   });
+  // Leading whitespace must not hide a formula character.
+  const whitespace = [" =1+1", " \t=1+1", "\n=1+1", "\r\n@SUM(A1)", "\u00a0\u2003+1", "  -cmd"];
+  const guarded = sandbox.fusionEvidenceToCsv(whitespace.map((text) => ({ ...item(undefined), fusion: text })));
+  const fusionCells = [...guarded.slice(guarded.indexOf("\n") + 1).matchAll(/"((?:[^"]|"")*)"/g)]
+    .map((m) => m[1]).filter((_, i) => i % width === 0);
+  assert.deepStrictEqual(fusionCells, whitespace.map((text) => `'${text}`));
+  const plain = sandbox.fusionEvidenceToCsv([{ ...item(undefined), fusion: " ABC::DEF", interpretation: "-4" }]);
+  assert.ok(plain.includes('" ABC::DEF"') && plain.includes('"-4"'), "ordinary text and plain numbers are untouched");
   const last = row(prefixes.length);
   assert.strictEqual(col(last, "gfo_total_points"), "-4", "a negative total stays numeric");
   assert.strictEqual(col(last, "interpretation"), "-4", "a plain numeric string is left alone");
@@ -321,10 +329,82 @@ function testGfoPmidLinksValidated() {
   assert.ok(!walk(root).some((node) => String(node.href || "").includes("javascript")));
 }
 
+function fusionOnlySandbox(fetchImpl) {
+  const sandbox = loadApp({ fetchImpl });
+  const fusionOnly = {
+    run_id: "fusion-only", annotations: [], genes_annotated: 0, fusions_processed: 1,
+    fusion_evidence: [item(FIXTURES.scored)],
+  };
+  sandbox.state.currentResult = fusionOnly;
+  sandbox.state.resultsViewMode = "fusion";
+  sandbox.elements.exportFormat.value = "csv";
+  sandbox.renderAnnotationResult(fusionOnly);
+  assert.strictEqual(sandbox.elements.exportButton.disabled, false, "precondition: export enabled");
+  return sandbox;
+}
+
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+async function testFormatChangeDuringPendingRerunKeepsExportLocked() {
+  const sandbox = fusionOnlySandbox(() => new Promise(() => {})); // the rerun request never answers
+  const { elements } = sandbox;
+  sandbox.bindEvents(); // registers the real Export-format change handler
+  const changeFormat = (value) => {
+    elements.exportFormat.value = value;
+    (elements.exportFormat._listeners.get("change") || []).forEach((handler) => handler({ type: "change" }));
+  };
+  changeFormat("pdf");
+  assert.strictEqual(elements.exportButton.disabled, true);
+  sandbox.rerunSavedRun("fusion-only");
+  await flush();
+  assert.strictEqual(sandbox.state.isRunning, true, "the rerun is pending");
+  assert.strictEqual(elements.exportButton.disabled, true);
+  changeFormat("csv");
+  assert.strictEqual(elements.exportButton.disabled, true, "PDF->CSV during a pending rerun stays locked");
+  changeFormat("json");
+  assert.strictEqual(elements.exportButton.disabled, true);
+  sandbox.switchResultsView("results");
+  sandbox.switchResultsView("fusion");
+  assert.strictEqual(elements.exportButton.disabled, true, "tab switches during a rerun stay locked");
+  sandbox.setRunning(false);
+  assert.strictEqual(elements.exportButton.disabled, false, "export unlocks once the run ends");
+}
+
+async function testFusionEvidencePollWhileRunningKeepsExportLocked() {
+  const responses = [];
+  const fetchImpl = () => new Promise((resolve) => responses.push(resolve));
+  const sandbox = fusionOnlySandbox(fetchImpl);
+  const { elements } = sandbox;
+  let wake;
+  sandbox.sleep = () => new Promise((resolve) => { wake = resolve; });
+  const json = (body) => ({ ok: true, json: async () => body });
+  const done = sandbox.startFusionEvidenceJob([{ fusion: "ZNF708::RB1" }], "fusion-only");
+  await flush();
+  assert.strictEqual(sandbox.state.fusionEvidenceStatus, "running");
+  assert.strictEqual(elements.exportButton.disabled, true, "a starting fusion-evidence job locks export");
+  responses.shift()(json({ status_url: "/v1/fusion-evidence/jobs/1" }));
+  await flush();
+  // Poll render while the job is still running, returning one row.
+  responses.shift()(json({ status: "running", fusions_completed: 1, fusions_total: 2,
+    fusion_evidence: [item(FIXTURES.scored)] }));
+  await flush();
+  assert.strictEqual(sandbox.state.currentResult.fusion_evidence.length, 1);
+  assert.strictEqual(elements.exportButton.disabled, true, "a running poll render keeps export locked");
+  sandbox.updateExportState();
+  assert.strictEqual(elements.exportButton.disabled, true, "every caller sees the pending job");
+  wake();
+  await flush();
+  responses.shift()(json({ status: "complete", fusion_evidence: [item(FIXTURES.scored)] }));
+  await done;
+  assert.strictEqual(sandbox.state.fusionEvidenceStatus, "complete");
+  assert.strictEqual(elements.exportButton.disabled, false, "export unlocks when the job completes");
+}
+
 const tests = [testScoredZnf708Rb1, testReadThroughProvisionalNote, testQualitativeOnly, testUnscoredWithReason,
   testModelClaimNotScored, testAbsentResultLeavesDomUnchanged, testXssRenderedInertly, testExportColumns,
   testCsvExportUsesFusionTab, testCsvFormulaInjectionNeutralized, testExportButtonForFusionOnlyResults,
-  testExportButtonDownloadsFusionCsv, testGfoPmidLinksValidated];
+  testExportButtonDownloadsFusionCsv, testGfoPmidLinksValidated, testFormatChangeDuringPendingRerunKeepsExportLocked,
+  testFusionEvidencePollWhileRunningKeepsExportLocked];
 (async () => {
   for (const test of tests) {
     await test();

@@ -948,10 +948,21 @@ function setRunning(isRunning) {
   elements.runButton.textContent = isRunning ? "Running..." : "Run";
   elements.runButton.disabled = isRunning;
   syncRerunControls();
+  updateExportState();
 }
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// True while any annotation run/rerun, fusion-evidence job (including a
+// single-fusion re-run or retry) or annotation retry is running or pending.
+// updateExportState consults it on every call, so no caller (tab switch,
+// format change, polling render) can unlock Export mid-job.
+function exportJobPending() {
+  return Boolean(state.isRunning)
+    || state.fusionEvidenceStatus === "running"
+    || state.annotationRetryStatus === "running";
 }
 
 function updateExportState({ annotationExportDisabled = false } = {}) {
@@ -972,7 +983,7 @@ function updateExportState({ annotationExportDisabled = false } = {}) {
 
   elements.exportButton.disabled = isBenchmark
     ? !hasBenchmarkExport
-    : annotationExportDisabled || !(hasAnnotationExport || hasFusionExport);
+    : annotationExportDisabled === true || exportJobPending() || !(hasAnnotationExport || hasFusionExport);
 }
 
 function renderLoadingState(message) {
@@ -2502,7 +2513,7 @@ function switchResultsView(mode) {
   uiTrack().event({ type: "open", surface: "global", section: "tab", item_id: mode });
   uiTrack().setActiveTab(mode);
   // The Fusion evidence tab can enable export for fusion-only results.
-  updateExportState({ annotationExportDisabled: state.isRunning });
+  updateExportState();
   elements.tabResultsView.classList.toggle("active", mode === "results");
   elements.tabFusionEvidenceView.classList.toggle("active", mode === "fusion");
   elements.tabNoResultView.classList.toggle("active", mode === "noresult");
@@ -5186,13 +5197,21 @@ function fusionEvidenceToCsvRow(item) {
 // = + - @ (or a tab/CR that hides one) as a formula, so such text gets a
 // leading single quote. Numbers, and plain numeric strings such as a
 // negative total, stay as numbers.
-const CSV_FORMULA_PREFIX = /^[=+\-@\t\r]/;
+// Leading whitespace (spaces, tabs, CR/LF, Unicode spaces) is skipped when
+// looking for the formula character, since spreadsheets may trim it.
+const CSV_FORMULA_PREFIX = /^[=+\-@]/;
+const CSV_CONTROL_PREFIX = /^[\t\r]/;
 const CSV_PLAIN_NUMBER = /^[-+]?\d+(\.\d+)?$/;
+
+function csvNeedsFormulaGuard(text) {
+  if (CSV_PLAIN_NUMBER.test(text)) return false;
+  return CSV_CONTROL_PREFIX.test(text) || CSV_FORMULA_PREFIX.test(text.replace(/^\s+/, ""));
+}
 
 function safeCsvCell(value) {
   if (typeof value === "number") return csvCell(value);
   const text = Array.isArray(value) ? value.join("; ") : String(value ?? "");
-  return csvCell(CSV_FORMULA_PREFIX.test(text) && !CSV_PLAIN_NUMBER.test(text) ? `'${text}` : text);
+  return csvCell(csvNeedsFormulaGuard(text) ? `'${text}` : text);
 }
 
 function fusionEvidenceToCsv(fusionEvidence) {
@@ -5455,7 +5474,7 @@ function bindEvents() {
       setMessage(error.message, "error");
     }
   });
-  elements.exportFormat.addEventListener("change", updateExportState);
+  elements.exportFormat.addEventListener("change", () => updateExportState());
 }
 
 initSidebarResize();
