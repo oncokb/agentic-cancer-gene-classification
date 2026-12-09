@@ -35,6 +35,7 @@ from src.models.schema import (
     FusionOncogenicityClassification,
     FusionOncogenicityCriterion,
     FusionOncogenicityEvidence,
+    FusionOncogenicityModelClaim,
     FusionOncogenicityScenario,
     FusionPartnerEvidenceResult,
 )
@@ -265,46 +266,55 @@ def _names_partner(text: str, genes: Iterable[str]) -> bool:
 class CivicEntry:
     """A CIViC evidence entry for this fusion's partners, as rendered (and citable).
 
-    `fusion` is True only when the entry's molecular profile is a fusion
-    involving a partner; a partner SNV or expression entry is not fusion
-    precedent. `profile` is the text support checks read: the entry's own
-    descriptive fields, or the pair's fusion profile it inherits."""
+    `fusion` is True only when the entry's STRUCTURED molecular profile is a
+    fusion (`<A>::<B> Fusion`) naming a partner, or the entry inherits the
+    service's pair-level "CIViC MP" fusion profile. Free text never makes an
+    entry fusion precedent. `profile` is the canonical `<A>::<B> Fusion` name
+    (rebuilt from gene symbols, so it is safe to show outside the data
+    delimiters) or "" for non-fusion entries."""
 
     entry_id: str
     text: str
     pmids: frozenset[str]
     fusion: bool = False
     profile: str = ""
-    partners: frozenset[str] = frozenset()
-    inherited: bool = False
 
 
-_CIVIC_DESCRIPTIVE_KEYS = (
-    "molecular_profile", "molecularProfile", "profile", "variant", "name", "description", "statement",
-)
-_FUSION_TERMS = re.compile(r"(?i)::|\bfusions?\b|\brearrange|\btranslocation")
+# Structured fields that carry an entry's molecular profile / variant name.
+_CIVIC_PROFILE_KEYS = ("molecular_profile", "molecularProfile", "variant")
+# Any free-text field: an entry with one is not a bare service entry, so it
+# does not inherit the pair-level profile.
+_CIVIC_FREE_TEXT_KEYS = (*_CIVIC_PROFILE_KEYS, "profile", "name", "description", "statement")
+_STRUCTURED_FUSION = re.compile(r"\s*([A-Za-z0-9][A-Za-z0-9.\-]*)::([A-Za-z0-9][A-Za-z0-9.\-]*)\s+Fusion\s*")
 
 
-def _civic_descriptive_text(entry: Mapping[str, Any]) -> str:
-    parts = []
-    for key in _CIVIC_DESCRIPTIVE_KEYS:
-        value = entry.get(key)
-        if isinstance(value, Mapping):
-            value = value.get("name")
-        if isinstance(value, str) and value.strip():
-            parts.append(value.strip())
-    return " ".join(parts)
+def _field_text(entry: Mapping[str, Any], key: str) -> str:
+    value = entry.get(key)
+    if isinstance(value, Mapping):
+        value = value.get("name")
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _structured_fusion_profile(entry: Mapping[str, Any], genes: list[str]) -> str:
+    """`<A>::<B> Fusion` when a structured profile field is exactly a fusion
+    naming a partner; otherwise ""."""
+    upper = {gene.upper() for gene in genes}
+    for key in _CIVIC_PROFILE_KEYS:
+        match = _STRUCTURED_FUSION.fullmatch(_field_text(entry, key))
+        if match and {match.group(1).upper(), match.group(2).upper()} & upper:
+            return f"{match.group(1)}::{match.group(2)} Fusion"
+    return ""
 
 
 def civic_entries(knowledge: Any, five_gene: str, three_gene: str) -> list[CivicEntry]:
     """CIViC evidence entries attributable to this fusion's partners, within the prompt budget.
 
-    The fusion-annotation service attaches only evidence from the pair's own
-    "<5'>::<3'> Fusion" molecular profile (recorded in `sources` as "CIViC MP
-    <id>"), and those entries carry no descriptive text: they inherit that
-    fusion profile. An entry with its own descriptive text is judged on it: it
-    is fusion precedent only if it describes a fusion and names a partner.
-    Entries naming neither partner are not rendered and not citable."""
+    Fusion precedent comes only from structure: a profile/variant field that
+    is exactly `<A>::<B> Fusion` with a partner gene, or a bare entry (no
+    free-text fields) from the service's pair-level "CIViC MP" profile
+    (recorded in `sources`), which inherits `<5'>::<3'> Fusion`. Other entries
+    that name a partner are rendered as "not fusion precedent"; entries naming
+    neither partner are not rendered and not citable."""
     if not isinstance(knowledge, Mapping):
         return []
     genes = [gene for gene in (five_gene, three_gene) if gene]
@@ -317,17 +327,13 @@ def civic_entries(knowledge: Any, five_gene: str, three_gene: str) -> list[Civic
         if not isinstance(entry, Mapping):
             continue
         full = json.dumps(entry, default=str, sort_keys=True)
-        described = _civic_descriptive_text(entry)
-        if described:
-            partners = frozenset(gene for gene in genes if _names_partner(described, [gene]))
-            fusion = bool(partners) and bool(_FUSION_TERMS.search(described))
-            profile = described
-        elif pair_profile:
-            partners, fusion, profile = frozenset(genes), True, f"{five_gene}::{three_gene} Fusion"
+        bare = not any(_field_text(entry, key) for key in _CIVIC_FREE_TEXT_KEYS)
+        if bare and pair_profile:
+            profile = f"{five_gene}::{three_gene} Fusion"
         else:
-            continue
-        if not partners and not _names_partner(full, genes):
-            continue
+            profile = _structured_fusion_profile(entry, genes)
+            if not profile and not _names_partner(full, genes):
+                continue
         if budget <= 0:
             break
         raw_id = str(entry.get("id") or entry.get("evidence_id") or "")
@@ -336,60 +342,8 @@ def civic_entries(knowledge: Any, five_gene: str, three_gene: str) -> list[Civic
         budget -= len(rendered)
         complete = len(rendered.rstrip("…"))
         pmids = frozenset(m.group(1) for m in _KNOWLEDGE_PMID.finditer(full) if m.end() <= complete)
-        entries.append(CivicEntry(entry_id, rendered, pmids, fusion, profile, partners, inherited=not described))
+        entries.append(CivicEntry(entry_id, rendered, pmids, fusion=bool(profile), profile=profile))
     return entries
-
-
-@dataclass(frozen=True)
-class SuppliedRecord:
-    """A citable record from the prompt, with what it can support."""
-
-    record_id: str
-    text: str
-    fusion: bool
-    pair: bool
-    partners: frozenset[str]
-    peer_reviewed: bool
-
-
-def _is_case_report(card: EvidenceCard) -> bool:
-    return card.evidence_type == "case_report" or any("case report" in t.lower() for t in card.publication_types)
-
-
-def supplied_records(
-    parsed: ParsedFusionInput,
-    evidence: FusionEvidenceResult,
-    partners: Mapping[str, Optional[FusionPartnerEvidenceResult]],
-    civic: list[CivicEntry],
-) -> dict[str, SuppliedRecord]:
-    records: dict[str, SuppliedRecord] = {}
-    pair_genes = frozenset(g for g in (parsed.five_gene, parsed.three_gene) if g)
-
-    def add_card(card: EvidenceCard, pair: bool, genes: frozenset[str]) -> None:
-        pmid = _card_pmid(card)
-        if pmid is None:
-            return
-        previous = records.get(pmid)
-        records[pmid] = SuppliedRecord(
-            pmid,
-            f"{card.title} {card.abstract or card.quote or ''}",
-            True,
-            pair or bool(previous and previous.pair),
-            genes | (previous.partners if previous else frozenset()),
-            not card.is_preprint and not _is_case_report(card),
-        )
-
-    for card in evidence.evidence_cards:
-        add_card(card, True, pair_genes)
-    for gene, result in partners.items():
-        for card in result.evidence_cards if result is not None else []:
-            add_card(card, False, frozenset({gene}))
-    for entry in civic:
-        records[entry.entry_id] = SuppliedRecord(
-            entry.entry_id, entry.profile, entry.fusion,
-            entry.fusion and entry.partners == pair_genes, entry.partners if entry.fusion else frozenset(), False,
-        )
-    return records
 
 
 def pubmed_incomplete_warnings(
@@ -582,12 +536,9 @@ def build_prompt(
     if civic:
         for entry in civic:
             allowed.update(entry.pmids)
-            # Only the inherited pair profile (built from the gene symbols) is shown
+            # The canonical profile is rebuilt from gene symbols, so it is safe to show
             # outside the data delimiters; an entry's own text stays inside them.
-            if entry.fusion and entry.inherited:
-                kind = f"fusion precedent; molecular profile: {entry.profile}"
-            else:
-                kind = "fusion precedent" if entry.fusion else "not fusion precedent"
+            kind = f"fusion precedent; molecular profile: {entry.profile}" if entry.fusion else "not fusion precedent"
             lines.append(f"Entry {entry.entry_id} ({kind}):")
             lines.append(_untrusted("civic", entry.text))
     else:
@@ -763,124 +714,50 @@ def _criteria_from_tool(
     return criteria
 
 
-_SEPARATOR = r"\s*(?:::|--|-|/)\s*"
-
-
-def _gene_at(text: str, gene: str, side: str) -> bool:
-    """True when fusion notation in `text` places `gene` at the 5' or 3' side."""
-    name = re.escape(gene)
-    if side == "five":
-        pattern = rf"(?<![A-Za-z0-9]){name}{_SEPARATOR}[A-Z][A-Za-z0-9]+"
-    else:
-        pattern = rf"[A-Z][A-Za-z0-9]*{_SEPARATOR}{name}(?![A-Za-z0-9])"
-    return re.search(pattern, text) is not None
-
-
-def _junction_evidence(text: str, gene: str) -> bool:
-    """A record naming `gene` and an exon or junction position."""
-    return _names_partner(text, [gene]) and re.search(r"(?i)\bexons?\b|\bjunction\b", text) is not None
-
-
-_C1_TIERS = (
-    "pair_multiple_publications",
-    "pair_case_report_or_database",
-    "partner_multiple_publications",
-    "partner_case_report_or_database",
-)
-
-
-def _supported_outcome(
-    criterion: FusionOncogenicityCriterion,
-    cited: list[SuppliedRecord],
-    parsed: ParsedFusionInput,
-) -> str:
-    """The strongest outcome, at or below the model's claim, that the cited
-    supplied records support for this criterion; "unknown" when none."""
-    number, claimed = criterion.number, criterion.outcome
-    fusion_records = [record for record in cited if record.fusion]
-    genes = [gene for gene in dict.fromkeys([parsed.five_gene, parsed.three_gene]) if gene]
-    if number == 1:
-        pair = [r for r in fusion_records if r.pair]
-        by_gene = {gene: [r for r in fusion_records if gene in r.partners] for gene in genes}
-        supported = {
-            "pair_multiple_publications": sum(r.peer_reviewed for r in pair) >= 2,
-            "pair_case_report_or_database": bool(pair),
-            "partner_multiple_publications": any(sum(r.peer_reviewed for r in rs) >= 2 for rs in by_gene.values()),
-            "partner_case_report_or_database": any(by_gene.values()),
-        }
-        start = _C1_TIERS.index(claimed)
-        return next((tier for tier in _C1_TIERS[start:] if supported[tier]), "unknown")
-    if number == 2:
-        same = [
-            any(_gene_at(r.text, gene, side) for r in fusion_records)
-            for gene, side in ((parsed.five_gene, "five"), (parsed.three_gene, "three"))
-        ]
-        if claimed == "neither":
-            opposite = all(
-                any(_gene_at(r.text, gene, side) for r in fusion_records)
-                for gene, side in ((parsed.five_gene, "three"), (parsed.three_gene, "five"))
-            )
-            return "neither" if opposite and not any(same) else "unknown"
-        count = sum(same)
-        if claimed == "both" and count == 2:
-            return "both"
-        return "one" if count >= 1 else "unknown"
-    if number == 3:
-        count = sum(any(_junction_evidence(r.text, gene) for r in fusion_records) for gene in genes)
-        if claimed == "neither":
-            return "neither" if fusion_records else "unknown"
-        if claimed == "both" and count >= 2:
-            return "both"
-        return "one" if count >= 1 else "unknown"
-    if number == 6:
-        return claimed if fusion_records else "unknown"
-    return claimed if cited else "unknown"  # criterion 8
+PRECEDENT_NOT_SCORED = "evidence lookup failed; precedent criteria not scored"
 
 
 def _gate_precedent_criteria(
     criteria: list[FusionOncogenicityCriterion],
     gaps: Iterable[str],
-    records: Mapping[str, SuppliedRecord],
-    parsed: ParsedFusionInput,
     warnings: list[str],
 ) -> list[FusionOncogenicityCriterion]:
-    """With failed lookups, keep each precedent-dependent outcome only as far as
-    the specific supplied records it cites support it:
-    C1 needs fusion records for the claimed tier; C2 orientation evidence for
-    each partner it claims; C3 junction-exon evidence for each partner it
-    claims; C6 a supporting fusion record; C8 a supporting record. Otherwise
-    the outcome is downgraded to the strongest supported tier, or unknown."""
+    """When ANY evidence lookup failed, the precedent criteria (C1, C2, C3, C6,
+    C8) are not scored: each is set to unknown (0 points) and the model's own
+    answer, rationale and citations are kept in `model_claim` for display. No
+    attempt is made to judge free-text support. C4 (domains) and C5 (frame) are
+    unaffected; C7 is computed."""
     gaps = list(gaps)
     if not gaps:
         return criteria
-    gated, changes = [], []
+    gated = []
     for criterion in criteria:
-        if criterion.number not in PRECEDENT_CRITERIA or criterion.outcome == "unknown":
+        if criterion.number not in PRECEDENT_CRITERIA:
             gated.append(criterion)
             continue
-        cited_ids = [*criterion.pmids, *(e for source in criterion.evidence_sources for e in source.civic_entries)]
-        cited = [records[record_id] for record_id in dict.fromkeys(cited_ids) if record_id in records]
-        outcome = _supported_outcome(criterion, cited, parsed)
-        if outcome != criterion.outcome:
-            changes.append(f"{criterion.number} ({criterion.outcome} → {outcome})")
-            criterion = criterion.model_copy(
-                update={
-                    "outcome": outcome,
-                    "points": RUBRIC_POINTS[criterion.number][outcome],
-                    "rationale": (
-                        f"{'Forced to unknown' if outcome == 'unknown' else f'Downgraded to {outcome}'}: "
-                        f"{'; '.join(gaps)}, and the cited supplied records do not support "
-                        f"{criterion.outcome!r}. Model rationale: {criterion.rationale}"
-                    ),
-                    "inputs": {**criterion.inputs, "model_outcome": criterion.outcome},
-                }
-            )
-        gated.append(criterion)
-    if changes:
-        warnings.append(
-            "Because an evidence lookup failed, criteria were limited to what their cited supplied "
-            "records support: " + ", ".join(changes) + "."
+        claim = FusionOncogenicityModelClaim(
+            outcome=criterion.outcome,
+            rationale=criterion.rationale,
+            evidence=criterion.evidence,
+            evidence_sources=criterion.evidence_sources,
+            pmids=criterion.pmids,
         )
+        gated.append(criterion.model_copy(update={
+            "outcome": "unknown",
+            "points": RUBRIC_POINTS[criterion.number]["unknown"],
+            "rationale": (
+                f"Not scored: {PRECEDENT_NOT_SCORED} ({'; '.join(gaps)}). "
+                "The model's answer is kept in model_claim."
+            ),
+            "evidence": [],
+            "evidence_sources": [],
+            "pmids": [],
+            "model_claim": claim,
+        }))
+    warnings.append(
+        f"{PRECEDENT_NOT_SCORED}: criteria {', '.join(map(str, PRECEDENT_CRITERIA))} set to unknown "
+        f"(failed: {'; '.join(gaps)})."
+    )
     return gated
 
 
@@ -982,8 +859,7 @@ async def _evaluate(
 
     citations = _CitationFilter(allowed_pmids, (entry.entry_id for entry in civic))
     criteria = _criteria_from_tool(tool_input, citations, tumor_type, warnings)
-    records = supplied_records(parsed, evidence, partners, civic)
-    criteria = _gate_precedent_criteria(criteria, decision.gaps, records, parsed, warnings)
+    criteria = _gate_precedent_criteria(criteria, decision.gaps, warnings)
     priors = _prior_frames(tool_input, parsed, warnings)
     germline = tool_input["germline_or_normal_tissue"]
     qualitative = _qualitative_text(tool_input, citations)

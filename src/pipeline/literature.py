@@ -1914,9 +1914,10 @@ _retry_sleep = asyncio.sleep  # indirection so tests can observe the backoff sch
 
 async def _with_incomplete_retries(attempt):
     """Run `attempt` (returning (value, complete)) up to 1 + N times with
-    exponential backoff. Returns (value, None) on a complete response, or the
-    last value and N once every attempt was incomplete. Exceptions (hard
-    failures) propagate unretried."""
+    exponential backoff. Returns (value, None) on a complete response, or
+    (None, N) once every attempt was incomplete: callers then accept an EMPTY
+    result ("treated as no result"), never the partial content. Exceptions
+    (hard failures) propagate unretried."""
     retries = max(0, settings.fusion_gfo_incomplete_retries)
     for index in range(retries + 1):
         value, complete = await attempt()
@@ -1925,7 +1926,7 @@ async def _with_incomplete_retries(attempt):
         if index < retries:
             await _retry_sleep(settings.fusion_gfo_incomplete_backoff_seconds * (2 ** index))
     logger.warning("PubMed response still incomplete after %d retries; accepting it as no result", retries)
-    return value, retries
+    return None, retries
 
 
 def _check_esearch_page(result: dict, max_results: int) -> None:
@@ -1941,9 +1942,10 @@ def _check_esearch_page(result: dict, max_results: int) -> None:
     expected = max(0, min(count - retstart, max_results))
     if count < 0:
         raise NCBIResponseError("PubMed search response has no valid count")
-    if len(result["idlist"]) < expected:
+    distinct = len(set(result["idlist"]))  # duplicate IDs do not fill a page
+    if distinct < expected:
         raise NCBIIncompleteResponse(
-            f"PubMed search reported {count} results but returned {len(result['idlist'])} of {expected} expected IDs"
+            f"PubMed search reported {count} results but returned {distinct} distinct of {expected} expected IDs"
         )
 
 
@@ -1979,8 +1981,8 @@ async def _esearch(
     strict validates the response shape the way uncached existence checks do,
     raising NCBIResponseError (so nothing is cached) when NCBI answers HTTP 200
     with an error body instead of an empty idlist. A page short of its reported
-    count is retried, then accepted as returned, cached with the short TTL and
-    reported in `notes`. Strict results are cached under their own key so
+    count (in distinct IDs) is retried, then accepted as EMPTY, cached with the
+    short TTL and reported in `notes`. Strict results are cached under their own key so
     lenient entries are never reused.
     """
     search_query = _exclude_retracted_query(query) if filter_retracted else query
@@ -2023,7 +2025,7 @@ async def _esearch(
 
     async def _strict_fetch() -> dict:
         ids, retries = await _with_incomplete_retries(_attempt)
-        return {"idlist": ids, INCOMPLETE_KEY: retries}
+        return {"idlist": ids if retries is None else [], INCOMPLETE_KEY: retries}
 
     payload = (
         await cached_call(
@@ -2122,8 +2124,8 @@ async def _efetch(
 
     strict raises NCBIResponseError on a malformed or errored response instead
     of returning no records, and caches under its own key. A response missing
-    requested PMIDs is retried, then accepted with the articles it returned,
-    cached with the short TTL and reported in `notes`."""
+    requested PMIDs is retried, then accepted as EMPTY (no articles kept for
+    that chunk), cached with the short TTL and reported in `notes`."""
     records = []
     for start in range(0, len(pmids), 200):
         records.extend(await _efetch_chunk(
@@ -2225,7 +2227,7 @@ async def _efetch_chunk(
 
         async def _strict_fetch() -> dict:
             fetched, retries = await _with_incomplete_retries(_attempt)
-            return {"records": fetched, INCOMPLETE_KEY: retries}
+            return {"records": fetched if retries is None else [], INCOMPLETE_KEY: retries}
 
         cache_key = f"pubmed:efetch:strict:v3:{','.join(sorted(pmids))}"
         payload = (

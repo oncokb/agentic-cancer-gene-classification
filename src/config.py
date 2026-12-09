@@ -8,7 +8,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # (src/pipeline/fusion_oncogenicity_evidence.py). Together with
 # fusion_oncogenicity.RUBRIC_VERSION it forms the classification cache key, so
 # bump it whenever the prompt or tool schema changes.
-FUSION_GFO_PROMPT_VERSION = "gfo-evidence-v4"
+FUSION_GFO_PROMPT_VERSION = "gfo-evidence-v5"
 
 
 class Settings(BaseSettings):
@@ -238,7 +238,7 @@ class Settings(BaseSettings):
     # Strict PubMed lookups on the GFO scoring path: an incomplete response (a
     # search page short of its reported count, or a fetch missing requested
     # PMIDs) is retried this many times with exponential backoff, then accepted
-    # as "no result" and cached for fusion_gfo_incomplete_ttl_seconds, with a
+    # as EMPTY ("no result") and cached for fusion_gfo_incomplete_ttl_seconds, with a
     # warning on the classification. Hard failures are never cached.
     fusion_gfo_incomplete_retries: int = Field(default=2, ge=0)
     fusion_gfo_incomplete_backoff_seconds: float = Field(default=0.5, ge=0)

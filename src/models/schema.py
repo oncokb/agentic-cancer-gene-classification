@@ -969,6 +969,17 @@ class FusionOncogenicityEvidence(BaseModel):
     )
 
 
+class FusionOncogenicityModelClaim(BaseModel):
+    """The model's original answer for a criterion that code did not score
+    (e.g. a precedent criterion after an evidence lookup failed), for display."""
+
+    outcome: str
+    rationale: str
+    evidence: list[str] = Field(default_factory=list)
+    evidence_sources: list[FusionOncogenicityEvidence] = Field(default_factory=list)
+    pmids: list[str] = Field(default_factory=list)
+
+
 class FusionOncogenicityCriterion(BaseModel):
     number: int = Field(ge=1, le=8)
     code: str
@@ -982,6 +993,10 @@ class FusionOncogenicityCriterion(BaseModel):
     evidence_sources: list[FusionOncogenicityEvidence] = Field(default_factory=list)
     pmids: list[str] = Field(default_factory=list)
     inputs: dict[str, Any] = Field(default_factory=dict)
+    model_claim: FusionOncogenicityModelClaim | None = Field(
+        default=None,
+        description="The model's original answer when code did not score this criterion (not counted).",
+    )
 
     @model_validator(mode="after")
     def validate_outcome(self) -> FusionOncogenicityCriterion:
