@@ -1531,3 +1531,45 @@ async def test_c6_model_claim_survives_missing_tumor_override_under_lookup_failu
     assert c6.number == 6 and (c6.outcome, c6.points) == ("unknown", 0)
     assert c6.model_claim.outcome == "multiple_neoplasms"
     assert c6.model_claim.rationale == "RB1 fusions occur in multiple neoplasm types."
+
+
+# --- Round 6 -------------------------------------------------------------------
+
+REQUIRED_BARE_KEYS = ("id", "type", "level", "disease", "therapies")
+
+
+@pytest.mark.parametrize("missing", REQUIRED_BARE_KEYS)
+def test_bare_entry_missing_a_required_service_key_does_not_inherit(missing):
+    entry = {k: v for k, v in SERVICE_BARE_ENTRY.items() if k != missing}
+    entries = gfo.civic_entries({"sources": ["CIViC MP 12"], "evidence": [entry]}, "ZNF708", "RB1")
+    assert all(not e.fusion for e in entries)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        # rest_provider.py / gn_provider.py shape with every nullable field null.
+        {"id": 21, "type": None, "level": None, "disease": None, "therapies": []},
+        # providers.py shape (adds significance) with nulls.
+        {"id": 22, "type": None, "level": None, "significance": None, "disease": None, "therapies": []},
+    ],
+)
+def test_real_service_entries_with_null_fields_still_inherit(entry):
+    entries = gfo.civic_entries({"sources": ["CIViC MP 12"], "evidence": [entry]}, "ZNF708", "RB1")
+    assert [(e.fusion, e.profile) for e in entries] == [(True, "ZNF708::RB1 Fusion")]
+
+
+async def test_id_only_civic_entry_stays_qualitative_and_is_not_cached_as_scored(monkeypatch, fake_redis):
+    """Codex repro: {"id": 5} under "CIViC MP 12" with empty PubMed must not score 6."""
+    annotation = {**copy.deepcopy(ZNF708_RB1_ANNOTATION), "knowledge": {"sources": ["CIViC MP 12"], "evidence": [{"id": 5}]}}
+    output = slide_tool_output()
+    output["qualitative_assessment"] = {"partner_roles": "RB1 is a tumor suppressor."}
+    Harness(monkeypatch, tool_output=output, annotation=annotation, partner_pmids={})
+
+    result = await gfo.classify_fusion_oncogenicity(_parsed(), TUMOR, _evidence())
+
+    assert result.scenario == "qualitative" and result.total_points is None
+    assert result.classification != "Likely oncogenic"
+    for key in fake_redis.keys_with_prefix("fusion_gfo:"):
+        cached = json.loads(fake_redis._store[key][0])
+        assert cached.get("scenario") == "qualitative" and cached.get("total_points") is None

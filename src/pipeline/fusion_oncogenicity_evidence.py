@@ -287,8 +287,11 @@ _CIVIC_PROFILE_KEYS = ("molecular_profile", "molecularProfile", "variant")
 # :152-156; rest_provider.py:221, :242-246; gn_provider.py:477, :499-503):
 #   sources: f"CIViC MP {mp['id']}"
 #   evidence: {"id", "type", "level", ["significance"], "disease", "therapies"}
+# Every provider emits all five required keys (type/level/disease/significance
+# may be None; therapies is always a list); only providers.py adds significance.
 _CIVIC_MP_SOURCE = re.compile(r"CIViC MP \d+")
-_CIVIC_BARE_KEYS = frozenset({"id", "type", "level", "significance", "disease", "therapies"})
+_CIVIC_BARE_REQUIRED_KEYS = frozenset({"id", "type", "level", "disease", "therapies"})
+_CIVIC_BARE_OPTIONAL_KEYS = frozenset({"significance"})
 _STRUCTURED_FUSION = re.compile(r"\s*([A-Za-z0-9][A-Za-z0-9.\-]*)::([A-Za-z0-9][A-Za-z0-9.\-]*)\s+Fusion\s*")
 
 
@@ -311,9 +314,11 @@ def _structured_fusion_profile(entry: Mapping[str, Any], genes: list[str]) -> st
 
 
 def _is_bare_service_entry(entry: Mapping[str, Any]) -> bool:
-    """True only for the service's exact bare evidence-entry shape: known keys,
-    scalar values (therapies a list of names), and no profile/variant/free text."""
-    if not entry.keys() <= _CIVIC_BARE_KEYS or "id" not in entry:
+    """True only for the service's exact bare evidence-entry shape: ALL five
+    required keys (id, type, level, disease, therapies), optionally
+    significance, nothing else; nullable scalars, therapies a list of names."""
+    keys = entry.keys()
+    if not (_CIVIC_BARE_REQUIRED_KEYS <= keys <= _CIVIC_BARE_REQUIRED_KEYS | _CIVIC_BARE_OPTIONAL_KEYS):
         return False
     if not (isinstance(entry["id"], int) and not isinstance(entry["id"], bool)
             or isinstance(entry["id"], str) and entry["id"].isdigit()):
@@ -321,7 +326,7 @@ def _is_bare_service_entry(entry: Mapping[str, Any]) -> bool:
     for key in ("type", "level", "significance", "disease"):
         if key in entry and not (entry[key] is None or isinstance(entry[key], str)):
             return False
-    therapies = entry.get("therapies", [])
+    therapies = entry["therapies"]
     return isinstance(therapies, list) and all(isinstance(t, str) for t in therapies)
 
 
