@@ -211,9 +211,120 @@ async function testCsvExportUsesFusionTab() {
   assert.deepStrictEqual(downloads, ["fusion_evidence.csv", "annotation_results.csv"]);
 }
 
+function testCsvFormulaInjectionNeutralized() {
+  const sandbox = loadApp({ fetchImpl: async () => ({ ok: false }) });
+  const prefixes = ["=", "+", "-", "@", "\t", "\r"];
+  const items = prefixes.map((prefix) => {
+    const oncogenicity = clone(FIXTURES.scored);
+    oncogenicity.warnings = [`${prefix}HYPERLINK("http://evil")`];
+    return { ...item(oncogenicity), fusion: `${prefix}cmd|' /C calc'!A0`, interpretation: `${prefix}1+1` };
+  });
+  const negative = clone(FIXTURES.scored);
+  negative.total_points = -4;
+  negative.classification = "Likely benign";
+  negative.criteria[6] = { ...negative.criteria[6], outcome: "yes", points: -4 };
+  items.push({ ...item(negative), interpretation: "-4" });
+  const csv = sandbox.fusionEvidenceToCsv(items);
+  // Parse quoted cells directly: tabs/CRs inside quotes must survive.
+  const newline = csv.indexOf("\n");
+  const header = csv.slice(0, newline).split(",");
+  const cells = [...csv.slice(newline + 1).matchAll(/"((?:[^"]|"")*)"/g)].map((m) => m[1].replace(/""/g, '"'));
+  const width = header.length;
+  const row = (i) => cells.slice(width * i, width * (i + 1));
+  assert.strictEqual(cells.length, width * items.length);
+  const col = (r, name) => r[header.indexOf(name)];
+  prefixes.forEach((prefix, i) => {
+    const r = row(i);
+    assert.strictEqual(col(r, "fusion"), `'${prefix}cmd|' /C calc'!A0`, JSON.stringify(prefix));
+    assert.strictEqual(col(r, "interpretation"), `'${prefix}1+1`);
+    assert.strictEqual(col(r, "gfo_warnings"), `'${prefix}HYPERLINK("http://evil")`);
+    r.forEach((cell) => assert.ok(!/^[=+\-@\t\r]/.test(cell) || /^[-+]?\d+(\.\d+)?$/.test(cell), cell));
+  });
+  const last = row(prefixes.length);
+  assert.strictEqual(col(last, "gfo_total_points"), "-4", "a negative total stays numeric");
+  assert.strictEqual(col(last, "interpretation"), "-4", "a plain numeric string is left alone");
+  assert.strictEqual(col(last, "gfo_criteria"), "C1:+1;C2:+1;C3:+1;C4:+1;C5:+1;C6:+1;C7:-4;C8:0");
+  assert.strictEqual(col(last, "gfo_class"), "Likely benign");
+}
+
+function testExportButtonForFusionOnlyResults() {
+  const sandbox = loadApp({ fetchImpl: async () => ({ ok: false }) });
+  const { elements, state } = sandbox;
+  elements.exportFormat.value = "csv";
+  const fusionOnly = {
+    run_id: "fusion-only", annotations: [], genes_annotated: 0, fusions_processed: 1,
+    fusion_evidence: [item(FIXTURES.scored)],
+  };
+  state.currentResult = fusionOnly;
+  sandbox.renderAnnotationResult(fusionOnly);
+  assert.strictEqual(state.resultsViewMode, "results");
+  assert.strictEqual(elements.exportButton.disabled, true, "gene CSV still needs annotations");
+  sandbox.switchResultsView("fusion");
+  assert.strictEqual(elements.exportButton.disabled, false, "fusion-only CSV export is enabled on the Fusion tab");
+  // Re-rendering (e.g. polling) on the Fusion tab keeps it enabled.
+  sandbox.renderAnnotationResult(fusionOnly);
+  assert.strictEqual(elements.exportButton.disabled, false);
+  sandbox.switchResultsView("results");
+  assert.strictEqual(elements.exportButton.disabled, true);
+  sandbox.switchResultsView("fusion");
+  assert.strictEqual(elements.exportButton.disabled, false);
+  elements.exportFormat.value = "pdf";
+  sandbox.updateExportState();
+  assert.strictEqual(elements.exportButton.disabled, true, "PDF has nothing to print for fusion-only results");
+  elements.exportFormat.value = "csv";
+  sandbox.updateExportState({ annotationExportDisabled: true });
+  assert.strictEqual(elements.exportButton.disabled, true, "a running job still locks export");
+  // Tab switches during a run keep export locked.
+  state.isRunning = true;
+  sandbox.switchResultsView("results");
+  sandbox.switchResultsView("fusion");
+  assert.strictEqual(elements.exportButton.disabled, true);
+  state.isRunning = false;
+  sandbox.updateExportState();
+  // With gene annotations, the Results tab keeps the gene CSV enabled.
+  const withGenes = { ...fusionOnly, run_id: "with-genes", annotations: [{ gene: "RB1" }], genes_annotated: 1 };
+  state.currentResult = withGenes;
+  sandbox.switchResultsView("results");
+  assert.strictEqual(elements.exportButton.disabled, false);
+}
+
+async function testExportButtonDownloadsFusionCsv() {
+  const sandbox = loadApp({ fetchImpl: async () => ({ ok: false }) });
+  const downloads = [];
+  sandbox.downloadBlob = (blob, name) => downloads.push([name, blob.text]);
+  sandbox.Blob = class { constructor(parts) { this.text = parts.join(""); } };
+  const fusionOnly = { run_id: "fusion-only", annotations: [], fusion_evidence: [item(FIXTURES.scored)] };
+  sandbox.state.currentResult = fusionOnly;
+  sandbox.elements.exportFormat.value = "csv";
+  sandbox.renderAnnotationResult(fusionOnly);
+  sandbox.switchResultsView("fusion");
+  assert.strictEqual(sandbox.elements.exportButton.disabled, false);
+  await sandbox.exportSelectedFormat();
+  assert.strictEqual(downloads.length, 1);
+  assert.strictEqual(downloads[0][0], "fusion_evidence.csv");
+  assert.ok(downloads[0][1].includes('"Likely oncogenic"'));
+}
+
+function testGfoPmidLinksValidated() {
+  const oncogenicity = clone(FIXTURES.scored);
+  oncogenicity.criteria[0].pmids = ["12345", "abc", "javascript:alert(1)"];
+  oncogenicity.criteria[0].evidence_sources = [];
+  const { card: root } = card(oncogenicity);
+  const c1 = rows(root)[0].row;
+  const links = walk(c1).filter((node) => node.tagName === "a");
+  assert.deepStrictEqual(links.map((a) => [a.textContent, a.href]),
+    [["12345", "https://pubmed.ncbi.nlm.nih.gov/12345/"]]);
+  const invalid = byClass(c1, "fusion-gfo-invalid-pmid");
+  assert.deepStrictEqual(invalid.map((node) => node.textContent),
+    ["Invalid PMID: abc", "Invalid PMID: javascript:alert(1)"]);
+  assert.ok(invalid.every((node) => node.tagName === "span" && !node.href && node.innerHTML === ""));
+  assert.ok(!walk(root).some((node) => String(node.href || "").includes("javascript")));
+}
+
 const tests = [testScoredZnf708Rb1, testReadThroughProvisionalNote, testQualitativeOnly, testUnscoredWithReason,
   testModelClaimNotScored, testAbsentResultLeavesDomUnchanged, testXssRenderedInertly, testExportColumns,
-  testCsvExportUsesFusionTab];
+  testCsvExportUsesFusionTab, testCsvFormulaInjectionNeutralized, testExportButtonForFusionOnlyResults,
+  testExportButtonDownloadsFusionCsv, testGfoPmidLinksValidated];
 (async () => {
   for (const test of tests) {
     await test();

@@ -957,6 +957,11 @@ function sleep(ms) {
 function updateExportState({ annotationExportDisabled = false } = {}) {
   const isBenchmark = state.currentView === "benchmark";
   const hasAnnotationExport = Boolean(state.currentResult?.annotations?.length);
+  // Fusion-only results (no gene annotations) still export from the Fusion
+  // evidence tab: CSV writes fusion_evidence.csv, JSON the whole result.
+  const hasFusionExport = state.resultsViewMode === "fusion"
+    && Boolean(state.currentResult?.fusion_evidence?.length)
+    && ["csv", "json"].includes(elements.exportFormat.value);
   const hasBenchmarkExport = Boolean(state.currentBenchmark);
   const csvOption = elements.exportFormat.querySelector('option[value="csv"]');
 
@@ -967,7 +972,7 @@ function updateExportState({ annotationExportDisabled = false } = {}) {
 
   elements.exportButton.disabled = isBenchmark
     ? !hasBenchmarkExport
-    : annotationExportDisabled || !hasAnnotationExport;
+    : annotationExportDisabled || !(hasAnnotationExport || hasFusionExport);
 }
 
 function renderLoadingState(message) {
@@ -2496,6 +2501,8 @@ function switchResultsView(mode) {
   state.resultsViewMode = mode;
   uiTrack().event({ type: "open", surface: "global", section: "tab", item_id: mode });
   uiTrack().setActiveTab(mode);
+  // The Fusion evidence tab can enable export for fusion-only results.
+  updateExportState({ annotationExportDisabled: state.isRunning });
   elements.tabResultsView.classList.toggle("active", mode === "results");
   elements.tabFusionEvidenceView.classList.toggle("active", mode === "fusion");
   elements.tabNoResultView.classList.toggle("active", mode === "noresult");
@@ -2514,7 +2521,6 @@ function renderAnnotationResult(result) {
   const hiddenAnnotations = allAnnotations.filter((a) => a.insufficient_evidence);
   const fusionEvidence = result.fusion_evidence || [];
   const showFusionTab = fusionEvidence.length > 0 || state.fusionEvidenceStatus === "running";
-  updateExportState();
   elements.clearResults.disabled = false;
   elements.shareRun.disabled = !result.run_id;
 
@@ -2542,6 +2548,8 @@ function renderAnnotationResult(result) {
       : (showFusionTab ? "fusion" : "noresult");
   }
   uiTrack().setActiveTab(state.currentView === "annotate" ? state.resultsViewMode : state.currentView);
+  // After the view mode is settled: export availability depends on the tab.
+  updateExportState();
   elements.tabResultsView.classList.toggle("active", state.resultsViewMode === "results");
   elements.tabFusionEvidenceView.classList.toggle("active", state.resultsViewMode === "fusion");
   elements.tabNoResultView.classList.toggle("active", state.resultsViewMode === "noresult");
@@ -3080,6 +3088,7 @@ const GFO_SOURCE_LABELS = {
   "database": "database",
   "preprint": "preprint",
 };
+const GFO_PMID_PATTERN = /^\d{1,9}$/;
 const GFO_ADJACENCY_NOTE = "Adjacency cutoff is provisional — the VICC panel has not defined 'adjacent'.";
 const GFO_QUALITATIVE_LABEL = "Qualitative assessment — no class (neither partner previously described in fusions)";
 
@@ -3175,7 +3184,16 @@ function appendGfoCitations(cell, pmidLists, civicEntries) {
   const civic = uniqueValues((civicEntries || []).filter(Boolean).map(String));
   if (pmids.length) {
     const row = appendFusionText(cell, "div", "citation-link-list");
-    pmids.forEach((pmid) => row.appendChild(makePubMedLink(pmid)));
+    pmids.forEach((pmid) => {
+      // Only a real PMID becomes a link; anything else is shown as inert text.
+      if (GFO_PMID_PATTERN.test(pmid)) {
+        row.appendChild(makePubMedLink(pmid));
+      } else {
+        const invalid = appendFusionText(row, "span", "review-badge quality-warning fusion-gfo-invalid-pmid",
+          `Invalid PMID: ${pmid}`);
+        invalid.title = "Not a PubMed ID; not linked";
+      }
+    });
   }
   if (civic.length) appendFusionText(cell, "div", "fusion-gfo-civic", `CIViC: ${civic.join(", ")}`);
   if (!pmids.length && !civic.length) appendFusionText(cell, "span", "subtle", "—");
@@ -5163,11 +5181,25 @@ function fusionEvidenceToCsvRow(item) {
   };
 }
 
+// OWASP CSV-injection guard for the fusion-evidence export, whose cells carry
+// model and evidence text: a spreadsheet would run a cell starting with
+// = + - @ (or a tab/CR that hides one) as a formula, so such text gets a
+// leading single quote. Numbers, and plain numeric strings such as a
+// negative total, stay as numbers.
+const CSV_FORMULA_PREFIX = /^[=+\-@\t\r]/;
+const CSV_PLAIN_NUMBER = /^[-+]?\d+(\.\d+)?$/;
+
+function safeCsvCell(value) {
+  if (typeof value === "number") return csvCell(value);
+  const text = Array.isArray(value) ? value.join("; ") : String(value ?? "");
+  return csvCell(CSV_FORMULA_PREFIX.test(text) && !CSV_PLAIN_NUMBER.test(text) ? `'${text}` : text);
+}
+
 function fusionEvidenceToCsv(fusionEvidence) {
   const rows = (fusionEvidence || []).map(fusionEvidenceToCsvRow);
   return [
     FUSION_EVIDENCE_CSV_HEADERS.join(","),
-    ...rows.map((row) => FUSION_EVIDENCE_CSV_HEADERS.map((header) => csvCell(row[header])).join(",")),
+    ...rows.map((row) => FUSION_EVIDENCE_CSV_HEADERS.map((header) => safeCsvCell(row[header])).join(",")),
   ].join("\n");
 }
 
