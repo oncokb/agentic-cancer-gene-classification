@@ -875,7 +875,7 @@ async def test_strict_partner_lookup_ignores_lenient_cache_seeded_with_bad_efetc
     strict = await literature.retrieve_fusion_partner_evidence("RB1", agnostic=True, strict=True)
     assert strict.has_precedent is True and strict.pmids == [RB1_PMID]
     assert calls["efetch"] == 1
-    assert fake_redis.keys_with_prefix(f"pubmed:efetch:strict:v3:{RB1_PMID}")
+    assert fake_redis.keys_with_prefix(f"pubmed:efetch:strict:gfo-strict-v5:{RB1_PMID}")
 
 
 async def test_exact_pair_http_200_error_is_not_cached_on_scoring_path(monkeypatch, fake_redis):
@@ -1095,11 +1095,11 @@ async def test_incomplete_on_every_attempt_is_accepted_and_cached_with_warning(
     if layer == "esearch":
         calls = _ncbi(monkeypatch, efetch_text=RB1_ARTICLE_XML, sleeps=sleeps,
                       esearch_page=_rb1_only(lambda attempt: (1, [])))
-        what, cache_prefix = "a PubMed search", "pubmed:esearch:strict:v2:"
+        what, cache_prefix = "a PubMed search", "pubmed:esearch:strict:gfo-strict-v5:"
     else:
         calls = _ncbi(monkeypatch, sleeps=sleeps, esearch_page=_rb1_only(lambda attempt: (1, [RB1_PMID])),
                       efetch_text='<?xml version="1.0"?><PubmedArticleSet/>')
-        what, cache_prefix = "a PubMed article fetch", "pubmed:efetch:strict:v3:"
+        what, cache_prefix = "a PubMed article fetch", "pubmed:efetch:strict:gfo-strict-v5:"
     output = slide_tool_output()
     output["qualitative_assessment"] = {"partner_roles": "RB1 is a tumor suppressor."}
     harness = Harness(monkeypatch, tool_output=output, real_partner_lookup=True)
@@ -1203,7 +1203,7 @@ async def test_efetch_coverage_counts_articles_without_abstracts(monkeypatch, fa
     # Returned but filtered out for lacking an abstract: covered, so a real (cacheable) result.
     records = await literature._efetch([RB1_PMID], object(), strict=True)
     assert records == []
-    assert fake_redis.keys_with_prefix("pubmed:efetch:strict:v3:")
+    assert fake_redis.keys_with_prefix("pubmed:efetch:strict:gfo-strict-v5:")
 
 
 # B4'': CIViC counts as fusion precedent only when it describes a fusion.
@@ -1332,7 +1332,7 @@ async def test_persistently_partial_search_page_is_cached_empty(monkeypatch, fak
 
     assert set(_rb1_terms(calls).values()) == {3} and calls["efetch"] == 0  # no partial IDs were fetched
     # The cached payload matches the warning: no IDs kept.
-    for payload in _cached_json(fake_redis, "pubmed:esearch:strict:v2:", "RB1"):
+    for payload in _cached_json(fake_redis, "pubmed:esearch:strict:gfo-strict-v5:", "RB1"):
         assert payload == {"idlist": [], "incomplete_after_retries": 2}
     assert _cached_json(fake_redis, "fusion_partner_evidence:", '"RB1"')[0]["records"] == []
     assert f"PMID {RB1_PMID}" not in harness.llm_calls[0]["user"]
@@ -1354,7 +1354,7 @@ async def test_fetch_missing_some_pmids_after_retries_is_cached_empty(monkeypatc
     result = await gfo.classify_fusion_oncogenicity(_parsed(), TUMOR, _evidence())
 
     assert calls["efetch"] == 3
-    (payload,) = _cached_json(fake_redis, "pubmed:efetch:strict:v3:", RB1_PMID)
+    (payload,) = _cached_json(fake_redis, "pubmed:efetch:strict:gfo-strict-v5:", RB1_PMID)
     assert payload == {"records": [], "incomplete_after_retries": 2}  # the returned article is not kept
     assert f"PMID {RB1_PMID}" not in harness.llm_calls[0]["user"]
     assert result.scenario == "qualitative"
@@ -1378,3 +1378,156 @@ async def test_golden_znf708_rb1_still_scores_six_with_structured_civic(monkeypa
     assert "1 CIViC fusion entry involving a partner" in prompt
     assert all(c.model_claim is None for c in result.criteria)
     assert (result.total_points, result.classification) == (6, "Likely oncogenic")
+
+
+# --- Round 5 -------------------------------------------------------------------
+
+STRICT_TOKEN = config.FUSION_GFO_STRICT_CACHE_VERSION
+STALE_NOTE = "PubMed returned incomplete results for a PubMed search after 2 retries; treated as no result."
+
+
+def _stale_payload(key, payload):
+    """What an older commit could have cached: accepted-incomplete results with warnings."""
+    if key.startswith("pubmed:esearch:"):
+        return {"idlist": [], "incomplete_after_retries": 2}
+    if key.startswith("pubmed:efetch:"):
+        return {"records": [], "incomplete_after_retries": 2}
+    if key.startswith("fusion_partner_evidence:"):
+        return {**payload, "records": [], "pubmed_incomplete": [STALE_NOTE]}
+    return {**payload, "retrieved_count": 0, "pmids": [], "evidence_cards": [], "pubmed_incomplete": [STALE_NOTE]}
+
+
+def _retire_to_pre_round5_keys(fake_redis):
+    """Move every strict cache entry to the key 84a28d7 used, with a stale payload,
+    and drop cached classifications, so the next call starts from a warm OLD cache."""
+    old_keys = []
+    for key in list(fake_redis._store):
+        if STRICT_TOKEN not in key:
+            continue
+        old = (
+            key.replace(f"pubmed:esearch:strict:{STRICT_TOKEN}:", "pubmed:esearch:strict:v2:")
+            .replace(f"pubmed:efetch:strict:{STRICT_TOKEN}:", "pubmed:efetch:strict:v3:")
+            .replace(f'"strict": "{STRICT_TOKEN}"', '"strict": 2')
+        )
+        assert old != key
+        value, expires = fake_redis._store.pop(key)
+        stale = json.dumps(_stale_payload(old, json.loads(value)))
+        fake_redis._store[old] = (stale.encode() if isinstance(value, bytes) else stale, expires)
+        old_keys.append(old)
+    for key in fake_redis.keys_with_prefix("fusion_gfo:"):
+        del fake_redis._store[key]
+    return old_keys
+
+
+# B3 round 5: payloads cached under the pre-round-5 strict keys are never served.
+async def test_warm_pre_round5_strict_partner_caches_are_ignored(monkeypatch, fake_redis):
+    calls = _ncbi(monkeypatch, efetch_text=RB1_ARTICLE_XML, esearch_page=_rb1_only(lambda attempt: (1, [RB1_PMID])))
+    harness = Harness(monkeypatch, real_partner_lookup=True)
+    await gfo.classify_fusion_oncogenicity(_parsed(), TUMOR, _evidence())
+    old_keys = _retire_to_pre_round5_keys(fake_redis)
+    assert {k.split(":")[0] + ":" + k.split(":")[1] for k in old_keys} >= {"pubmed:esearch", "pubmed:efetch"}
+    assert any(k.startswith("fusion_partner_evidence:") for k in old_keys)
+    searches, fetches = sum(_rb1_terms(calls).values()), calls["efetch"]
+
+    result = await gfo.classify_fusion_oncogenicity(_parsed(), TUMOR, _evidence())
+
+    # Re-validated against PubMed instead of reading the stale entries.
+    assert sum(_rb1_terms(calls).values()) > searches and calls["efetch"] > fetches
+    assert f"PMID {RB1_PMID}" in harness.llm_calls[-1]["user"]
+    assert not any("PubMed returned incomplete results" in w for w in result.warnings)
+    assert fake_redis.keys_with_prefix(f"pubmed:esearch:strict:{STRICT_TOKEN}:")
+    assert fake_redis.keys_with_prefix(f"pubmed:efetch:strict:{STRICT_TOKEN}:")
+
+
+async def test_warm_pre_round5_strict_exact_pair_cache_is_ignored(monkeypatch, fake_redis):
+    from src.pipeline import literature
+
+    calls = _ncbi(monkeypatch, efetch_text=RB1_ARTICLE_XML, esearch_page=lambda term, attempt: (1, [RB1_PMID]))
+
+    async def no_aliases(*genes):
+        return [], []
+
+    monkeypatch.setattr(literature, "resolve_fusion_partner_aliases", no_aliases)
+    await literature.retrieve_fusion_evidence("ZNF708::RB1", tumor_type=TUMOR, strict=True)
+    old_keys = _retire_to_pre_round5_keys(fake_redis)
+    assert any(k.startswith("fusion_evidence:") and '"strict": 2' in k for k in old_keys)
+    searches = calls["esearch"]
+
+    result = await literature.retrieve_fusion_evidence("ZNF708::RB1", tumor_type=TUMOR, strict=True)
+
+    assert calls["esearch"] > searches
+    assert result._pubmed_warnings == [] and result.retrieved_count >= 1
+
+
+def test_strict_version_token_is_only_in_strict_keys():
+    from src.pipeline import literature
+
+    strict = literature._fusion_evidence_cache_key("ZNF708::RB1", TUMOR, 20, strict=True)
+    lenient = literature._fusion_evidence_cache_key("ZNF708::RB1", TUMOR, 20)
+    assert f'"strict": "{STRICT_TOKEN}"' in strict
+    assert STRICT_TOKEN not in lenient and '"strict"' not in lenient
+
+
+# B4 round 5: only the service's exact bare-entry shape inherits the pair profile.
+SERVICE_BARE_ENTRY = {
+    "id": 11, "type": "Predictive", "level": "C", "significance": "Sensitivity",
+    "disease": "Choroid plexus carcinoma", "therapies": ["Palbociclib"],
+}
+
+
+@pytest.mark.parametrize(
+    ("sources", "entry", "fusion"),
+    [
+        # Real service shapes (providers.py includes significance; rest/gn providers do not).
+        (["CIViC MP 4155"], SERVICE_BARE_ENTRY, True),
+        (["CIViC MP 4155"], {k: v for k, v in SERVICE_BARE_ENTRY.items() if k != "significance"}, True),
+        (["CIViC MP 4155"], {"id": "11", "type": None, "level": None, "disease": None, "therapies": []}, True),
+        # Codex repro 1: an extra free-text field is not the bare shape.
+        (["CIViC MP 12"], {"id": 12, "text": "RB1 SNV in lung cancer; no fusion detected"}, False),
+        # Codex repro 2: a variant (any form) is not the bare shape.
+        (["CIViC MP 12"], {"id": 13, "variant": {"displayName": "RB1 R661W"}}, False),
+        # Wrong value types are not the bare shape either.
+        (["CIViC MP 12"], {**SERVICE_BARE_ENTRY, "disease": {"name": "RB1 SNV"}}, False),
+        (["CIViC MP 12"], {**SERVICE_BARE_ENTRY, "id": True}, False),
+    ],
+)
+def test_only_exact_service_bare_entries_inherit_the_pair_profile(sources, entry, fusion):
+    entries = gfo.civic_entries({"sources": sources, "evidence": [entry]}, "ZNF708", "RB1")
+    if fusion:
+        assert [(e.fusion, e.profile) for e in entries] == [(True, "ZNF708::RB1 Fusion")]
+    else:
+        assert all(not e.fusion for e in entries)
+
+
+@pytest.mark.parametrize(
+    "source", ["CIViC MP is unavailable", "CIViC MP", "CIViC MP 12 (fallback)", "CIViC error: CIViC MP 12", " CIViC MP 12"],
+)
+def test_civic_mp_source_marker_must_match_the_service_format(source):
+    # Codex repro 3: a bare entry under a non-service marker does not inherit, so it is
+    # neither precedent nor (naming no partner) rendered.
+    assert gfo.civic_entries({"sources": [source], "evidence": [SERVICE_BARE_ENTRY]}, "ZNF708", "RB1") == []
+
+
+async def test_snv_entry_with_free_text_under_mp_source_stays_qualitative(monkeypatch, fake_redis):
+    knowledge = {"sources": ["CIViC MP 12"], "evidence": [{"id": 12, "text": "RB1 SNV in lung cancer; no fusion detected"}]}
+    annotation = {**copy.deepcopy(ZNF708_RB1_ANNOTATION), "knowledge": knowledge}
+    output = slide_tool_output()
+    output["qualitative_assessment"] = {"partner_roles": "RB1 is a tumor suppressor."}
+    harness = Harness(monkeypatch, tool_output=output, annotation=annotation, partner_pmids={})
+
+    result = await gfo.classify_fusion_oncogenicity(_parsed(), TUMOR, _evidence())
+
+    assert "Entry civic:12 (not fusion precedent):" in harness.llm_calls[0]["user"]
+    assert result.scenario == "qualitative" and result.total_points is None
+
+
+# Non-blocking: C6's model claim is captured before the missing-tumor override.
+async def test_c6_model_claim_survives_missing_tumor_override_under_lookup_failure(monkeypatch, fake_redis):
+    Harness(monkeypatch, partner_pmids={})
+
+    result = await gfo.classify_fusion_oncogenicity(_parsed(), None, _evidence(tumor_type=None, retrieval_status="failed"))
+
+    c6 = result.criteria[5]
+    assert c6.number == 6 and (c6.outcome, c6.points) == ("unknown", 0)
+    assert c6.model_claim.outcome == "multiple_neoplasms"
+    assert c6.model_claim.rationale == "RB1 fusions occur in multiple neoplasm types."

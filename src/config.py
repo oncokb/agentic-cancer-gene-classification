@@ -8,7 +8,14 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # (src/pipeline/fusion_oncogenicity_evidence.py). Together with
 # fusion_oncogenicity.RUBRIC_VERSION it forms the classification cache key, so
 # bump it whenever the prompt or tool schema changes.
-FUSION_GFO_PROMPT_VERSION = "gfo-evidence-v5"
+FUSION_GFO_PROMPT_VERSION = "gfo-evidence-v6"
+
+# Version token in the cache keys of all four STRICT (GFO-path) PubMed layers:
+# strict ESearch, strict EFetch, strict exact-pair evidence and strict partner
+# precedent (src/pipeline/literature.py). Bump it whenever the strict
+# validation/acceptance rules change, so payloads cached under older rules are
+# never served. Lenient keys do not include it.
+FUSION_GFO_STRICT_CACHE_VERSION = "gfo-strict-v5"
 
 
 class Settings(BaseSettings):

@@ -32,7 +32,7 @@ import httpx
 from aiolimiter import AsyncLimiter
 from tenacity import RetryError
 
-from src.config import settings
+from src.config import FUSION_GFO_STRICT_CACHE_VERSION, settings
 from src.models.schema import (
     AliasMatch,
     EvidenceCard,
@@ -1174,8 +1174,8 @@ def _fusion_evidence_cache_key(
     fusion: str, tumor_type: Optional[str], max_results: int, strict: bool = False,
 ) -> str:
     # Strict (validated) results live under their own key; lenient keys are unchanged.
-    # strict 2: payload records accepted-incomplete PubMed responses.
-    extra: Dict[str, Any] = {"strict": 2} if strict else {}
+    # The strict version token retires payloads cached under older strict rules.
+    extra: Dict[str, Any] = {"strict": FUSION_GFO_STRICT_CACHE_VERSION} if strict else {}
     return "fusion_evidence:" + json.dumps(
         {
             **extra,
@@ -1571,7 +1571,7 @@ async def _retrieve_fusion_partner_records(
         "max_results": max_results,
     }
     if strict:
-        key_fields["strict"] = 2  # 2: payload records accepted-incomplete PubMed responses
+        key_fields["strict"] = FUSION_GFO_STRICT_CACHE_VERSION  # retires older strict payloads
     cache_key = "fusion_partner_evidence:" + json.dumps(key_fields, sort_keys=True)
 
     async def _compute() -> Any:
@@ -2029,7 +2029,8 @@ async def _esearch(
 
     payload = (
         await cached_call(
-            f"pubmed:esearch:strict:v2:{search_query}:{max_results}", _strict_fetch, ttl_for=incomplete_ttl,
+            f"pubmed:esearch:strict:{FUSION_GFO_STRICT_CACHE_VERSION}:{search_query}:{max_results}",
+            _strict_fetch, ttl_for=incomplete_ttl,
         )
         if use_cache else await _strict_fetch()
     )
@@ -2229,7 +2230,7 @@ async def _efetch_chunk(
             fetched, retries = await _with_incomplete_retries(_attempt)
             return {"records": fetched if retries is None else [], INCOMPLETE_KEY: retries}
 
-        cache_key = f"pubmed:efetch:strict:v3:{','.join(sorted(pmids))}"
+        cache_key = f"pubmed:efetch:strict:{FUSION_GFO_STRICT_CACHE_VERSION}:{','.join(sorted(pmids))}"
         payload = (
             await cached_call(cache_key, _strict_fetch, ttl_for=incomplete_ttl)
             if use_cache else await _strict_fetch()

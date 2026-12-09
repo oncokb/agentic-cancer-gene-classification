@@ -282,9 +282,13 @@ class CivicEntry:
 
 # Structured fields that carry an entry's molecular profile / variant name.
 _CIVIC_PROFILE_KEYS = ("molecular_profile", "molecularProfile", "variant")
-# Any free-text field: an entry with one is not a bare service entry, so it
-# does not inherit the pair-level profile.
-_CIVIC_FREE_TEXT_KEYS = (*_CIVIC_PROFILE_KEYS, "profile", "name", "description", "statement")
+# The fusion-annotation service's exact pair-level source marker and bare
+# evidence-entry shape (fusion-annotation src/fusion_annotation/providers.py:142,
+# :152-156; rest_provider.py:221, :242-246; gn_provider.py:477, :499-503):
+#   sources: f"CIViC MP {mp['id']}"
+#   evidence: {"id", "type", "level", ["significance"], "disease", "therapies"}
+_CIVIC_MP_SOURCE = re.compile(r"CIViC MP \d+")
+_CIVIC_BARE_KEYS = frozenset({"id", "type", "level", "significance", "disease", "therapies"})
 _STRUCTURED_FUSION = re.compile(r"\s*([A-Za-z0-9][A-Za-z0-9.\-]*)::([A-Za-z0-9][A-Za-z0-9.\-]*)\s+Fusion\s*")
 
 
@@ -306,20 +310,35 @@ def _structured_fusion_profile(entry: Mapping[str, Any], genes: list[str]) -> st
     return ""
 
 
+def _is_bare_service_entry(entry: Mapping[str, Any]) -> bool:
+    """True only for the service's exact bare evidence-entry shape: known keys,
+    scalar values (therapies a list of names), and no profile/variant/free text."""
+    if not entry.keys() <= _CIVIC_BARE_KEYS or "id" not in entry:
+        return False
+    if not (isinstance(entry["id"], int) and not isinstance(entry["id"], bool)
+            or isinstance(entry["id"], str) and entry["id"].isdigit()):
+        return False
+    for key in ("type", "level", "significance", "disease"):
+        if key in entry and not (entry[key] is None or isinstance(entry[key], str)):
+            return False
+    therapies = entry.get("therapies", [])
+    return isinstance(therapies, list) and all(isinstance(t, str) for t in therapies)
+
+
 def civic_entries(knowledge: Any, five_gene: str, three_gene: str) -> list[CivicEntry]:
     """CIViC evidence entries attributable to this fusion's partners, within the prompt budget.
 
     Fusion precedent comes only from structure: a profile/variant field that
-    is exactly `<A>::<B> Fusion` with a partner gene, or a bare entry (no
-    free-text fields) from the service's pair-level "CIViC MP" profile
-    (recorded in `sources`), which inherits `<5'>::<3'> Fusion`. Other entries
+    is exactly `<A>::<B> Fusion` with a partner gene, or an entry in the
+    service's exact bare shape when `sources` carries the service's exact
+    "CIViC MP <id>" marker; such an entry inherits `<5'>::<3'> Fusion`. Other entries
     that name a partner are rendered as "not fusion precedent"; entries naming
     neither partner are not rendered and not citable."""
     if not isinstance(knowledge, Mapping):
         return []
     genes = [gene for gene in (five_gene, three_gene) if gene]
     pair_profile = any(
-        isinstance(source, str) and source.startswith("CIViC MP") for source in knowledge.get("sources") or []
+        isinstance(source, str) and _CIVIC_MP_SOURCE.fullmatch(source) for source in knowledge.get("sources") or []
     )
     entries: list[CivicEntry] = []
     budget = _KNOWLEDGE_CHARS
@@ -327,8 +346,7 @@ def civic_entries(knowledge: Any, five_gene: str, three_gene: str) -> list[Civic
         if not isinstance(entry, Mapping):
             continue
         full = json.dumps(entry, default=str, sort_keys=True)
-        bare = not any(_field_text(entry, key) for key in _CIVIC_FREE_TEXT_KEYS)
-        if bare and pair_profile:
+        if pair_profile and _is_bare_service_entry(entry):
             profile = f"{five_gene}::{three_gene} Fusion"
         else:
             profile = _structured_fusion_profile(entry, genes)
@@ -670,15 +688,16 @@ def _criteria_from_tool(
     citations: _CitationFilter,
     tumor_type: Optional[str],
     warnings: list[str],
+    model_claims: dict[int, FusionOncogenicityModelClaim],
 ) -> list[FusionOncogenicityCriterion]:
+    """Criteria from the tool output, sanitized. `model_claims` receives each
+    criterion's sanitized model answer BEFORE any code override (e.g. C6 with no
+    tumor type), for display if the criterion is later not scored."""
     criteria = []
     for number in LLM_CRITERIA:
         raw = tool_input[f"criterion_{number}"]
         outcome = raw["outcome"]
         rationale = citations.text(raw["rationale"].strip())
-        if number == 6 and not tumor_type:
-            outcome = "unknown"
-            rationale = "No tumor type was supplied, so the neoplasm under study is unknown."
         sources = []
         for item in raw.get("evidence") or []:
             if not isinstance(item, Mapping) or not str(item.get("text") or "").strip():
@@ -696,6 +715,13 @@ def _criteria_from_tool(
                 )
             )
         pmids = list(dict.fromkeys([*citations.pmids(raw.get("pmids")), *(p for s in sources for p in s.pmids)]))
+        evidence = [f"[{source.source_type}] {source.text}" for source in sources]
+        model_claims[number] = FusionOncogenicityModelClaim(
+            outcome=outcome, rationale=rationale, evidence=evidence, evidence_sources=sources, pmids=pmids,
+        )
+        if number == 6 and not tumor_type:
+            outcome = "unknown"
+            rationale = "No tumor type was supplied, so the neoplasm under study is unknown."
         code, label = _CRITERIA[number]
         criteria.append(
             FusionOncogenicityCriterion(
@@ -706,7 +732,7 @@ def _criteria_from_tool(
                 points=RUBRIC_POINTS[number][outcome],
                 method="llm",
                 rationale=rationale,
-                evidence=[f"[{source.source_type}] {source.text}" for source in sources],
+                evidence=evidence,
                 evidence_sources=sources,
                 pmids=pmids,
             )
@@ -721,6 +747,7 @@ def _gate_precedent_criteria(
     criteria: list[FusionOncogenicityCriterion],
     gaps: Iterable[str],
     warnings: list[str],
+    model_claims: Mapping[int, FusionOncogenicityModelClaim],
 ) -> list[FusionOncogenicityCriterion]:
     """When ANY evidence lookup failed, the precedent criteria (C1, C2, C3, C6,
     C8) are not scored: each is set to unknown (0 points) and the model's own
@@ -735,7 +762,7 @@ def _gate_precedent_criteria(
         if criterion.number not in PRECEDENT_CRITERIA:
             gated.append(criterion)
             continue
-        claim = FusionOncogenicityModelClaim(
+        claim = model_claims.get(criterion.number) or FusionOncogenicityModelClaim(
             outcome=criterion.outcome,
             rationale=criterion.rationale,
             evidence=criterion.evidence,
@@ -858,8 +885,9 @@ async def _evaluate(
         )
 
     citations = _CitationFilter(allowed_pmids, (entry.entry_id for entry in civic))
-    criteria = _criteria_from_tool(tool_input, citations, tumor_type, warnings)
-    criteria = _gate_precedent_criteria(criteria, decision.gaps, warnings)
+    model_claims: dict[int, FusionOncogenicityModelClaim] = {}
+    criteria = _criteria_from_tool(tool_input, citations, tumor_type, warnings, model_claims)
+    criteria = _gate_precedent_criteria(criteria, decision.gaps, warnings, model_claims)
     priors = _prior_frames(tool_input, parsed, warnings)
     germline = tool_input["germline_or_normal_tissue"]
     qualitative = _qualitative_text(tool_input, citations)
