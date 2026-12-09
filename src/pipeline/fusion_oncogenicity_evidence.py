@@ -51,7 +51,7 @@ from src.pipeline.fusion_oncogenicity import (
     ReportedFrame,
     assemble_classification,
 )
-from src.pipeline.literature import retrieve_fusion_partner_evidence
+from src.pipeline.literature import PUBMED_INCOMPLETE_PHRASE, retrieve_fusion_partner_evidence
 from src.pipeline.llm_client import complete_with_tool
 
 logger = logging.getLogger(__name__)
@@ -390,6 +390,28 @@ def supplied_records(
             entry.fusion and entry.partners == pair_genes, entry.partners if entry.fusion else frozenset(), False,
         )
     return records
+
+
+def pubmed_incomplete_warnings(
+    evidence: FusionEvidenceResult, partners: Mapping[str, Optional[FusionPartnerEvidenceResult]]
+) -> list[str]:
+    """Warnings for PubMed responses accepted as incomplete after retries (treated as no result)."""
+    sources = [("Exact-pair evidence", evidence)] + [
+        (f"{gene} fusion-partner precedent", result) for gene, result in partners.items() if result is not None
+    ]
+    return [
+        f"{label}: {note}"
+        for label, result in sources
+        for note in dict.fromkeys(getattr(result, "_pubmed_warnings", None) or [])
+    ]
+
+
+def _classification_ttl(payload: Any) -> Optional[int]:
+    """A classification built on PubMed responses accepted as incomplete gets the short TTL."""
+    warnings = payload.get("warnings") if isinstance(payload, Mapping) else None
+    if any(PUBMED_INCOMPLETE_PHRASE in warning for warning in warnings or []):
+        return settings.fusion_gfo_incomplete_ttl_seconds
+    return None
 
 
 def failed_lookups(
@@ -931,7 +953,7 @@ async def _evaluate(
     civic = civic_entries(annotation.get("knowledge"), parsed.five_gene, parsed.three_gene)
     decision = detect_scenario(evidence, partners, civic)
     scenario = decision.scenario
-    warnings = list(decision.warnings)
+    warnings = [*decision.warnings, *pubmed_incomplete_warnings(evidence, partners)]
     prompt, allowed_pmids = build_prompt(parsed, tumor_type, annotation, evidence, partners, decision, civic)
     try:
         tool_input = await complete_with_tool(
@@ -1018,6 +1040,7 @@ async def _classify(
             fusion_oncogenicity_cache_key(parsed, tumor_type),
             compute,
             ttl_seconds=settings.fusion_gfo_cache_ttl_seconds,
+            ttl_for=_classification_ttl,
             force_refresh=force_refresh,
         )
     except _TransientOncogenicity as exc:

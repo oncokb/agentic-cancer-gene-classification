@@ -1174,7 +1174,8 @@ def _fusion_evidence_cache_key(
     fusion: str, tumor_type: Optional[str], max_results: int, strict: bool = False,
 ) -> str:
     # Strict (validated) results live under their own key; lenient keys are unchanged.
-    extra: Dict[str, Any] = {"strict": True} if strict else {}
+    # strict 2: payload records accepted-incomplete PubMed responses.
+    extra: Dict[str, Any] = {"strict": 2} if strict else {}
     return "fusion_evidence:" + json.dumps(
         {
             **extra,
@@ -1252,15 +1253,22 @@ async def retrieve_fusion_evidence(
     cache_key = _fusion_evidence_cache_key(fusion, tumor_type, max_results, strict=strict)
 
     async def _compute() -> dict:
+        notes: List[str] = []
         result = await _retrieve_fusion_evidence_uncached(
             fusion,
             tumor_type=tumor_type,
             max_results=max_results,
-            **({"strict": True} if strict else {}),
+            **({"strict": True, "notes": notes} if strict else {}),
         )
         if result.partial:
+            result._pubmed_warnings = list(dict.fromkeys(notes))
             raise _PartialFusionEvidence(result)
-        return result.model_dump()
+        payload = result.model_dump()
+        if strict:
+            # Kept in the cached payload (only under the strict key) so cache hits
+            # still report it; popped before building the result.
+            payload["pubmed_incomplete"] = list(dict.fromkeys(notes))
+        return payload
 
     try:
         payload = await cached_call(
@@ -1268,8 +1276,12 @@ async def retrieve_fusion_evidence(
             _compute,
             ttl_seconds=settings.fusion_evidence_cache_ttl_seconds,
             force_refresh=force_refresh,
+            # Lenient calls keep their original call shape.
+            **({"ttl_for": incomplete_ttl} if strict else {}),
         )
+        pubmed_warnings = payload.pop("pubmed_incomplete", None) or []
         result = FusionEvidenceResult(**payload)
+        result._pubmed_warnings = pubmed_warnings
     except _PartialFusionEvidence as exc:
         result = exc.result
     if fusion != submitted:
@@ -1282,6 +1294,7 @@ async def _retrieve_fusion_evidence_uncached(
     tumor_type: Optional[str],
     max_results: int,
     strict: bool = False,
+    notes: Optional[List[str]] = None,
 ) -> FusionEvidenceResult:
     five_prime, three_prime = split_fusion(fusion)
     five_aliases: List[str] = []
@@ -1299,7 +1312,7 @@ async def _retrieve_fusion_evidence_uncached(
 
     client = _get_ncbi_client()
     # Lenient calls keep their original signature (and cache keys).
-    ncbi_options = {"strict": True} if strict else {}
+    ncbi_options: Dict[str, Any] = {"strict": True, "notes": notes} if strict else {}
     cooccurrence_retmax = max_results * _COOCCURRENCE_RETMAX_MULTIPLIER
     search_results = await asyncio.gather(
         *[
@@ -1540,12 +1553,15 @@ async def _retrieve_fusion_partner_records(
     agnostic: bool,
     max_results: int,
     strict: bool = False,
+    notes: Optional[List[str]] = None,
 ) -> List[LiteratureRecord]:
     """Cached, Tier-1-only retrieval — no Tier 2 agentic fallback, since this is an
     optional curator-triggered follow-up rather than part of the core annotation.
 
-    strict raises NCBIResponseError on a malformed PubMed search response
-    instead of treating it as "no precedent", so nothing is cached."""
+    strict raises NCBIResponseError on a malformed PubMed response instead of
+    treating it as "no precedent", so nothing is cached. Incomplete responses
+    accepted after retries are recorded in the cached payload (and in `notes`),
+    which is then cached with the short TTL."""
     key_fields: Dict[str, Any] = {
         "gene": gene.strip().upper(),
         "tumor_type": (
@@ -1555,14 +1571,15 @@ async def _retrieve_fusion_partner_records(
         "max_results": max_results,
     }
     if strict:
-        key_fields["strict"] = True
+        key_fields["strict"] = 2  # 2: payload records accepted-incomplete PubMed responses
     cache_key = "fusion_partner_evidence:" + json.dumps(key_fields, sort_keys=True)
 
-    async def _compute() -> List[dict]:
+    async def _compute() -> Any:
         queries = _fusion_partner_precedent_queries(gene, tumor_type, agnostic)
         client = _get_ncbi_client()
+        computed_notes: List[str] = []
         # Lenient calls keep their original signature (and cache keys).
-        esearch_options = {"strict": True} if strict else {}
+        esearch_options: Dict[str, Any] = {"strict": True, "notes": computed_notes} if strict else {}
         pmid_lists = await asyncio.gather(*[_esearch(q, max_results, client, **esearch_options) for q in queries])
         seen_pmids: Set[str] = set()
         pmids: List[str] = []
@@ -1578,11 +1595,19 @@ async def _retrieve_fusion_partner_records(
                 gene,
             )
         )
-        return [record.model_dump() for record in records]
+        dumped = [record.model_dump() for record in records]
+        if not strict:
+            return dumped
+        return {"records": dumped, "pubmed_incomplete": list(dict.fromkeys(computed_notes))}
 
     payload = await cached_call(
-        cache_key, _compute, ttl_seconds=settings.fusion_partner_evidence_cache_ttl_seconds
+        cache_key, _compute, ttl_seconds=settings.fusion_partner_evidence_cache_ttl_seconds,
+        **({"ttl_for": incomplete_ttl} if strict else {}),
     )
+    if strict:
+        if notes is not None:
+            notes.extend(payload.get("pubmed_incomplete") or [])
+        payload = payload["records"]
     return [LiteratureRecord(**record) for record in payload]
 
 
@@ -1603,11 +1628,14 @@ async def retrieve_fusion_partner_evidence(
     """
     max_results = max_results or settings.fusion_partner_evidence_max_results
     exclude = exclude_pmids or set()
-    records = await _retrieve_fusion_partner_records(gene, tumor_type, agnostic, max_results, strict=strict)
+    notes: List[str] = []
+    records = await _retrieve_fusion_partner_records(
+        gene, tumor_type, agnostic, max_results, **({"strict": True, "notes": notes} if strict else {}),
+    )
     records = [record for record in records if record.pmid not in exclude]
 
     scope = "tumor_type_scoped" if (tumor_type and not agnostic) else "all_tumor_types"
-    return FusionPartnerEvidenceResult(
+    result = FusionPartnerEvidenceResult(
         gene=gene,
         tumor_type=tumor_type,
         scope=scope,
@@ -1617,6 +1645,8 @@ async def retrieve_fusion_partner_evidence(
         interpretation=_fusion_partner_interpretation(gene, tumor_type, agnostic, records),
         evidence_cards=_fusion_partner_evidence_cards(records),
     )
+    result._pubmed_warnings = notes
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1856,25 +1886,70 @@ class NCBIResponseError(RuntimeError):
     """NCBI returned a response that cannot establish PMID validity."""
 
 
+class NCBIIncompleteResponse(NCBIResponseError):
+    """A well-formed but incomplete NCBI response: a search page short of its
+    reported count, or a fetch missing requested PMIDs. Strict lookups retry
+    these, then accept them (see _with_incomplete_retries)."""
+
+
+# Marker stored in strict cache payloads: the number of retries after which an
+# incomplete response was accepted, or None for a complete response.
+INCOMPLETE_KEY = "incomplete_after_retries"
+PUBMED_INCOMPLETE_PHRASE = "PubMed returned incomplete results"
+
+
+def pubmed_incomplete_note(what: str, retries: int) -> str:
+    return f"{PUBMED_INCOMPLETE_PHRASE} for {what} after {retries} retries; treated as no result."
+
+
+def incomplete_ttl(payload: Any) -> Optional[int]:
+    """cached_call ttl_for: the short TTL for a payload accepted as incomplete."""
+    if isinstance(payload, dict) and (payload.get(INCOMPLETE_KEY) is not None or payload.get("pubmed_incomplete")):
+        return settings.fusion_gfo_incomplete_ttl_seconds
+    return None
+
+
+_retry_sleep = asyncio.sleep  # indirection so tests can observe the backoff schedule
+
+
+async def _with_incomplete_retries(attempt):
+    """Run `attempt` (returning (value, complete)) up to 1 + N times with
+    exponential backoff. Returns (value, None) on a complete response, or the
+    last value and N once every attempt was incomplete. Exceptions (hard
+    failures) propagate unretried."""
+    retries = max(0, settings.fusion_gfo_incomplete_retries)
+    for index in range(retries + 1):
+        value, complete = await attempt()
+        if complete:
+            return value, None
+        if index < retries:
+            await _retry_sleep(settings.fusion_gfo_incomplete_backoff_seconds * (2 ** index))
+    logger.warning("PubMed response still incomplete after %d retries; accepting it as no result", retries)
+    return value, retries
+
+
 def _check_esearch_page(result: dict, max_results: int) -> None:
     """Strict ESearch: the idlist must hold every ID the reported count implies
     for the requested page. count 0 with no IDs is a real empty result; a
-    positive count with fewer IDs is a truncated (transient) response."""
+    positive count with fewer IDs is incomplete (NCBIIncompleteResponse); a
+    missing or invalid count is a hard error."""
     try:
         count = int(result.get("count"))
         retstart = int(result.get("retstart") or 0)
     except (TypeError, ValueError) as exc:
         raise NCBIResponseError("PubMed search response has no valid count") from exc
     expected = max(0, min(count - retstart, max_results))
-    if count < 0 or len(result["idlist"]) < expected:
-        raise NCBIResponseError(
+    if count < 0:
+        raise NCBIResponseError("PubMed search response has no valid count")
+    if len(result["idlist"]) < expected:
+        raise NCBIIncompleteResponse(
             f"PubMed search reported {count} results but returned {len(result['idlist'])} of {expected} expected IDs"
         )
 
 
 def _check_efetch_coverage(root: "ET.Element", pmids: List[str]) -> None:
     """Strict EFetch: every requested PMID must come back as an article (before
-    any abstract or retraction filtering); unexplained gaps are transient."""
+    any abstract or retraction filtering); gaps raise NCBIIncompleteResponse."""
     returned = set()
     for article in [*root.findall(".//PubmedArticle"), *root.findall(".//PubmedBookArticle")]:
         pmid_el = article.find("./MedlineCitation/PMID")
@@ -1884,7 +1959,7 @@ def _check_efetch_coverage(root: "ET.Element", pmids: List[str]) -> None:
             returned.add(pmid_el.text.strip())
     missing = [pmid for pmid in pmids if pmid not in returned]
     if missing:
-        raise NCBIResponseError(
+        raise NCBIIncompleteResponse(
             f"PubMed article response omitted {len(missing)} of {len(pmids)} requested PMIDs"
         )
 
@@ -1897,17 +1972,20 @@ async def _esearch(
     use_cache: bool = True,
     filter_retracted: bool = True,
     strict: bool = False,
+    notes: Optional[List[str]] = None,
 ) -> List[str]:
     """Return matching PMIDs; existence checks can bypass cache and retraction filtering.
 
     strict validates the response shape the way uncached existence checks do,
     raising NCBIResponseError (so nothing is cached) when NCBI answers HTTP 200
-    with an error body instead of an empty idlist. Strict results are cached
-    under their own key so earlier lenient entries are never reused.
+    with an error body instead of an empty idlist. A page short of its reported
+    count is retried, then accepted as returned, cached with the short TTL and
+    reported in `notes`. Strict results are cached under their own key so
+    lenient entries are never reused.
     """
     search_query = _exclude_retracted_query(query) if filter_retracted else query
 
-    async def _fetch() -> List[str]:
+    async def _search() -> dict:
         params = _ncbi_params(
             {"db": "pubmed", "term": search_query, "retmax": max_results, "sort": "relevance"}
         )
@@ -1924,14 +2002,38 @@ async def _esearch(
                 or any(not isinstance(pmid, str) for pmid in result["idlist"])
             ):
                 raise NCBIResponseError("Invalid PubMed existence response")
-            if strict:
-                _check_esearch_page(result, max_results)
-        return payload.get("esearchresult", {}).get("idlist", [])
+            return result
+        return payload.get("esearchresult", {})
 
-    if not use_cache:
-        return await _fetch()
-    prefix = "pubmed:esearch:strict" if strict else "pubmed:esearch"
-    return await cached_call(f"{prefix}:{search_query}:{max_results}", _fetch)
+    async def _fetch() -> List[str]:
+        return (await _search()).get("idlist", [])
+
+    if not strict:
+        if not use_cache:
+            return await _fetch()
+        return await cached_call(f"pubmed:esearch:{search_query}:{max_results}", _fetch)
+
+    async def _attempt() -> tuple:
+        result = await _search()
+        try:
+            _check_esearch_page(result, max_results)
+        except NCBIIncompleteResponse:
+            return list(result["idlist"]), False
+        return list(result["idlist"]), True
+
+    async def _strict_fetch() -> dict:
+        ids, retries = await _with_incomplete_retries(_attempt)
+        return {"idlist": ids, INCOMPLETE_KEY: retries}
+
+    payload = (
+        await cached_call(
+            f"pubmed:esearch:strict:v2:{search_query}:{max_results}", _strict_fetch, ttl_for=incomplete_ttl,
+        )
+        if use_cache else await _strict_fetch()
+    )
+    if payload.get(INCOMPLETE_KEY) is not None and notes is not None:
+        notes.append(pubmed_incomplete_note("a PubMed search", payload[INCOMPLETE_KEY]))
+    return list(payload["idlist"])
 
 
 async def _esearch_since(
@@ -2014,17 +2116,19 @@ def _parse_pub_year(pub_date_el: Optional[ET.Element]) -> Optional[int]:
 
 async def _efetch(
     pmids: List[str], client: httpx.AsyncClient, *, filter_retracted: bool = True,
-    use_cache: bool = True, strict: bool = False,
+    use_cache: bool = True, strict: bool = False, notes: Optional[List[str]] = None,
 ) -> List[LiteratureRecord]:
     """Fetch and cache chunks of at most 200 PMIDs, preserving input order.
 
     strict raises NCBIResponseError on a malformed or errored response instead
-    of returning no records, and caches under its own key."""
+    of returning no records, and caches under its own key. A response missing
+    requested PMIDs is retried, then accepted with the articles it returned,
+    cached with the short TTL and reported in `notes`."""
     records = []
     for start in range(0, len(pmids), 200):
         records.extend(await _efetch_chunk(
             pmids[start:start + 200], client, filter_retracted=filter_retracted, use_cache=use_cache,
-            strict=strict,
+            **({"strict": True, "notes": notes} if strict else {}),
         ))
     by_pmid = {record.pmid: record for record in records}
     return [by_pmid[pmid] for pmid in pmids if pmid in by_pmid]
@@ -2037,10 +2141,12 @@ async def _efetch_chunk(
     filter_retracted: bool = True,
     use_cache: bool = True,
     strict: bool = False,
+    notes: Optional[List[str]] = None,
 ) -> List[LiteratureRecord]:
     """Fetch abstracts for a list of PMIDs, including journal and publication type metadata."""
     if not pmids:
         return []
+    covered = [True]  # strict: whether the last response returned every requested PMID
 
     async def _fetch() -> List[dict]:
         params = _ncbi_params({
@@ -2054,7 +2160,11 @@ async def _efetch_chunk(
             if strict:
                 if root.tag != "PubmedArticleSet" or root.find(".//ERROR") is not None:
                     raise NCBIResponseError("Invalid PubMed article response")
-                _check_efetch_coverage(root, pmids)
+                try:
+                    _check_efetch_coverage(root, pmids)
+                    covered[0] = True
+                except NCBIIncompleteResponse:
+                    covered[0] = False
             for article in root.findall(".//PubmedArticle"):
                 pmid_el = article.find(".//PMID")
                 pmid = pmid_el.text if pmid_el is not None else None
@@ -2108,9 +2218,26 @@ async def _efetch_chunk(
             logger.warning("XML parse error in efetch: %s", exc)
         return records
 
-    prefix = "pubmed:efetch:strict:v2" if strict else "pubmed:efetch:v2"
-    cache_key = f"{prefix}:{','.join(sorted(pmids))}"
-    records = await cached_call(cache_key, _fetch) if use_cache else await _fetch()
+    if strict:
+        async def _attempt() -> tuple:
+            fetched = await _fetch()
+            return fetched, covered[0]
+
+        async def _strict_fetch() -> dict:
+            fetched, retries = await _with_incomplete_retries(_attempt)
+            return {"records": fetched, INCOMPLETE_KEY: retries}
+
+        cache_key = f"pubmed:efetch:strict:v3:{','.join(sorted(pmids))}"
+        payload = (
+            await cached_call(cache_key, _strict_fetch, ttl_for=incomplete_ttl)
+            if use_cache else await _strict_fetch()
+        )
+        if payload.get(INCOMPLETE_KEY) is not None and notes is not None:
+            notes.append(pubmed_incomplete_note("a PubMed article fetch", payload[INCOMPLETE_KEY]))
+        records = payload["records"]
+    else:
+        cache_key = f"pubmed:efetch:v2:{','.join(sorted(pmids))}"
+        records = await cached_call(cache_key, _fetch) if use_cache else await _fetch()
     parsed_records = [LiteratureRecord(**r) for r in records]
     return _filter_retracted_records(parsed_records) if filter_retracted else parsed_records
 

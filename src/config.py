@@ -235,6 +235,14 @@ class Settings(BaseSettings):
     fusion_gfo_scoring_enabled: bool = False
     fusion_gfo_cache_ttl_seconds: int = 604800
     fusion_gfo_max_tokens: int = Field(default=4096, gt=0)
+    # Strict PubMed lookups on the GFO scoring path: an incomplete response (a
+    # search page short of its reported count, or a fetch missing requested
+    # PMIDs) is retried this many times with exponential backoff, then accepted
+    # as "no result" and cached for fusion_gfo_incomplete_ttl_seconds, with a
+    # warning on the classification. Hard failures are never cached.
+    fusion_gfo_incomplete_retries: int = Field(default=2, ge=0)
+    fusion_gfo_incomplete_backoff_seconds: float = Field(default=0.5, ge=0)
+    fusion_gfo_incomplete_ttl_seconds: int = Field(default=86400, gt=0)
 
     # Optional: OpenEvidence clinical-guideline / trial evidence lookup.
     # Off by default. When enabled, the UI renders an independent, on-demand

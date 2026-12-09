@@ -218,6 +218,9 @@ class FusionEvidenceResult(BaseModel):
     curation_version: Optional[int] = None
     curated_fields: List[str] = Field(default_factory=list)
     quality_flags: List["QualityFlag"] = Field(default_factory=list)
+    # Strict (GFO scoring) lookups only: PubMed responses accepted as incomplete
+    # after retries. Private, so API payloads are unchanged.
+    _pubmed_warnings: List[str] = PrivateAttr(default_factory=list)
     oncogenicity: Optional["FusionOncogenicityClassification"] = Field(
         default=None,
         description=(
@@ -277,6 +280,8 @@ class FusionPartnerEvidenceResult(BaseModel):
     pmids: List[str] = Field(default_factory=list)
     interpretation: str = ""
     evidence_cards: List[EvidenceCard] = Field(default_factory=list)
+    # Strict (GFO scoring) lookups only; see FusionEvidenceResult._pubmed_warnings.
+    _pubmed_warnings: List[str] = PrivateAttr(default_factory=list)
     # Curator override metadata (subject `fusion_partner`, see
     # src/pipeline/curation.py). Defaults mean "pipeline output only";
     # quality_flags only ever carries curation flags.

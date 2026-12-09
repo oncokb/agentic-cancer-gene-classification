@@ -775,10 +775,16 @@ def test_coordinates_are_not_redacted_as_citations():
 
 # B3': strict PubMed validation at both ESearch and EFetch layers.
 
-def _ncbi(monkeypatch, *, efetch_text, esearch_ids=(RB1_PMID,), esearch_error=False, esearch_count=None):
+def _ncbi(
+    monkeypatch, *, efetch_text=None, esearch_ids=(RB1_PMID,), esearch_error=False, esearch_count=None,
+    esearch_page=None, efetch_texts=None, sleeps=None,
+):
+    """Fake NCBI. esearch_page(term, attempt) -> (count, ids) | Exception varies the
+    search response per query and per attempt; efetch_texts gives successive fetch
+    bodies (the last one repeats). Backoff sleeps are recorded, not slept."""
     from src.pipeline import literature
 
-    calls = {"esearch": 0, "efetch": 0}
+    calls = {"esearch": 0, "efetch": 0, "terms": {}}
 
     class Response:
         def __init__(self, payload=None, text=""):
@@ -790,15 +796,32 @@ def _ncbi(monkeypatch, *, efetch_text, esearch_ids=(RB1_PMID,), esearch_error=Fa
     async def fake_ncbi_post(url, params, client, timeout=None):
         if "esearch" in url:
             calls["esearch"] += 1
+            term = params["term"]
+            attempt = calls["terms"][term] = calls["terms"].get(term, 0) + 1
+            if esearch_page is not None:
+                page = esearch_page(term, attempt - 1)
+                if isinstance(page, Exception):
+                    raise page
+                if page == "error":
+                    return Response({"esearchresult": {"ERROR": "Search Backend failed"}})
+                count, ids = page
+                return Response({"esearchresult": {"count": str(count), "retstart": "0", "idlist": list(ids)}})
             if esearch_error:
                 return Response({"esearchresult": {"ERROR": "Search Backend failed"}})
             count = len(esearch_ids) if esearch_count is None else esearch_count
             return Response({"esearchresult": {"count": str(count), "retstart": "0", "idlist": list(esearch_ids)}})
         calls["efetch"] += 1
+        if efetch_texts is not None:
+            return Response(text=efetch_texts[min(calls["efetch"], len(efetch_texts)) - 1])
         return Response(text=efetch_text)
+
+    async def record_sleep(delay):
+        if sleeps is not None:
+            sleeps.append(delay)
 
     monkeypatch.setattr(literature, "_ncbi_post", fake_ncbi_post)
     monkeypatch.setattr(literature, "_get_ncbi_client", lambda: object())
+    monkeypatch.setattr(literature, "_retry_sleep", record_sleep)
     return calls
 
 
@@ -840,7 +863,7 @@ async def test_strict_partner_lookup_ignores_lenient_cache_seeded_with_bad_efetc
     strict = await literature.retrieve_fusion_partner_evidence("RB1", agnostic=True, strict=True)
     assert strict.has_precedent is True and strict.pmids == [RB1_PMID]
     assert calls["efetch"] == 1
-    assert fake_redis.keys_with_prefix(f"pubmed:efetch:strict:v2:{RB1_PMID}")
+    assert fake_redis.keys_with_prefix(f"pubmed:efetch:strict:v3:{RB1_PMID}")
 
 
 async def test_exact_pair_http_200_error_is_not_cached_on_scoring_path(monkeypatch, fake_redis):
@@ -1016,43 +1039,179 @@ def test_esearch_page_validation(count, ids, max_results, ok):
     result = {"count": str(count), "retstart": "0", "idlist": ids}
     if ok:
         literature._check_esearch_page(result, max_results)
-    else:
-        with pytest.raises(literature.NCBIResponseError):
+    elif count == "n/a":  # malformed: a hard error, never retried or cached
+        with pytest.raises(literature.NCBIResponseError) as raised:
+            literature._check_esearch_page(result, max_results)
+        assert not isinstance(raised.value, literature.NCBIIncompleteResponse)
+    else:  # well formed but short: retried, then accepted
+        with pytest.raises(literature.NCBIIncompleteResponse):
             literature._check_esearch_page(result, max_results)
 
 
-async def test_truncated_esearch_page_is_not_cached_and_is_retried(monkeypatch, fake_redis):
-    calls = _ncbi(monkeypatch, efetch_text=RB1_ARTICLE_XML, esearch_ids=(), esearch_count=1)
+def _ttl(fake_redis, prefix):
+    """TTLs (FakeRedis clock starts at 0, so expiry == TTL) of the live keys under prefix."""
+    return {fake_redis._store[key][1] for key in fake_redis.keys_with_prefix(prefix)}
+
+
+def _rb1_only(rb1_page):
+    """Search pages: RB1's partner queries get rb1_page(attempt); ZNF708's are a real empty page."""
+    def page(term, attempt):
+        return rb1_page(attempt) if "RB1" in term else (0, [])
+    return page
+
+
+def _rb1_terms(calls):
+    return {term: count for term, count in calls["terms"].items() if "RB1" in term}
+
+
+INCOMPLETE_TTL = 3600
+
+
+@pytest.fixture
+def incomplete_policy(monkeypatch):
+    monkeypatch.setattr(config.settings, "fusion_gfo_incomplete_retries", 2)
+    monkeypatch.setattr(config.settings, "fusion_gfo_incomplete_backoff_seconds", 0.25)
+    monkeypatch.setattr(config.settings, "fusion_gfo_incomplete_ttl_seconds", INCOMPLETE_TTL)
+
+
+# Human decision on B3'': retry an incomplete response, then accept and cache it.
+@pytest.mark.parametrize("layer", ["esearch", "efetch"])
+async def test_incomplete_then_complete_on_retry_is_used_and_cached(monkeypatch, fake_redis, incomplete_policy, layer):
+    sleeps = []
+    if layer == "esearch":
+        calls = _ncbi(monkeypatch, efetch_text=RB1_ARTICLE_XML, sleeps=sleeps,
+                      esearch_page=_rb1_only(lambda attempt: (1, [] if attempt == 0 else [RB1_PMID])))
+    else:
+        calls = _ncbi(monkeypatch, sleeps=sleeps, esearch_page=_rb1_only(lambda attempt: (1, [RB1_PMID])),
+                      efetch_texts=['<?xml version="1.0"?><PubmedArticleSet/>', RB1_ARTICLE_XML])
     harness = Harness(monkeypatch, real_partner_lookup=True)
 
     first = await gfo.classify_fusion_oncogenicity(_parsed(), TUMOR, _evidence())
+
+    if layer == "esearch":
+        assert set(_rb1_terms(calls).values()) == {2}  # one retry per RB1 search
+    else:
+        assert calls["efetch"] == 2
+    assert sleeps and set(sleeps) == {0.25}  # only the first backoff step was needed
+    prompt = harness.llm_calls[0]["user"]
+    assert f"PMID {RB1_PMID}" in prompt and "lookup failed" not in prompt
+    assert first.scenario == "scored"
+    assert not any("PubMed returned incomplete results" in w for w in first.warnings)
+    # Complete results are cached with the normal TTLs.
+    assert _ttl(fake_redis, "fusion_gfo:") == {config.settings.fusion_gfo_cache_ttl_seconds}
+    assert _ttl(fake_redis, "fusion_partner_evidence:") == {config.settings.fusion_partner_evidence_cache_ttl_seconds}
+    assert INCOMPLETE_TTL not in _ttl(fake_redis, "pubmed:")
+
+    before = dict(calls["terms"]), calls["efetch"]
+    second = await gfo.classify_fusion_oncogenicity(_parsed(), TUMOR, _evidence())
+    assert second == first and len(harness.llm_calls) == 1
+    assert (calls["terms"], calls["efetch"]) == before
+
+
+@pytest.mark.parametrize("layer", ["esearch", "efetch"])
+async def test_incomplete_on_every_attempt_is_accepted_and_cached_with_warning(
+    monkeypatch, fake_redis, incomplete_policy, layer,
+):
+    sleeps = []
+    if layer == "esearch":
+        calls = _ncbi(monkeypatch, efetch_text=RB1_ARTICLE_XML, sleeps=sleeps,
+                      esearch_page=_rb1_only(lambda attempt: (1, [])))
+        what, cache_prefix = "a PubMed search", "pubmed:esearch:strict:v2:"
+    else:
+        calls = _ncbi(monkeypatch, sleeps=sleeps, esearch_page=_rb1_only(lambda attempt: (1, [RB1_PMID])),
+                      efetch_text='<?xml version="1.0"?><PubmedArticleSet/>')
+        what, cache_prefix = "a PubMed article fetch", "pubmed:efetch:strict:v3:"
+    output = slide_tool_output()
+    output["qualitative_assessment"] = {"partner_roles": "RB1 is a tumor suppressor."}
+    harness = Harness(monkeypatch, tool_output=output, real_partner_lookup=True)
+
+    first = await gfo.classify_fusion_oncogenicity(_parsed(), TUMOR, _evidence())
+
+    # 1 attempt + 2 retries, with exponential backoff between them.
+    if layer == "esearch":
+        rb1_terms = _rb1_terms(calls)
+        assert rb1_terms and set(rb1_terms.values()) == {3}
+        assert sorted(sleeps) == sorted([0.25, 0.5] * len(rb1_terms))
+    else:
+        assert calls["efetch"] == 3 and sleeps == [0.25, 0.5]
+    # Accepted as "no result": RB1 has no precedent, so the fusion is assessed qualitatively.
+    prompt = harness.llm_calls[0]["user"]
+    assert "lookup failed" not in prompt and "No fusion precedent retrieved" in prompt
+    assert first.scenario == "qualitative"
+    expected = (
+        f"RB1 fusion-partner precedent: PubMed returned incomplete results for {what} after 2 retries; "
+        "treated as no result."
+    )
+    assert expected in first.warnings
+    # Cached, with the shorter TTL, at every layer built on the incomplete response.
+    assert _ttl(fake_redis, "fusion_gfo:") == {INCOMPLETE_TTL}
+    assert _ttl(fake_redis, "fusion_partner_evidence:") == {INCOMPLETE_TTL, config.settings.fusion_partner_evidence_cache_ttl_seconds}
+    rb1_keys = [key for key in fake_redis.keys_with_prefix(cache_prefix) if "RB1" in key or RB1_PMID in key]
+    assert rb1_keys and {fake_redis._store[key][1] for key in rb1_keys} == {INCOMPLETE_TTL}
+
+    before = dict(calls["terms"]), calls["efetch"]
+    second = await gfo.classify_fusion_oncogenicity(_parsed(), TUMOR, _evidence())
+    assert second == first and expected in second.warnings
+    assert len(harness.llm_calls) == 1 and (calls["terms"], calls["efetch"]) == before
+
+    fake_redis.advance(INCOMPLETE_TTL)  # the accepted-empty result expires after the short TTL
+    await gfo.classify_fusion_oncogenicity(_parsed(), TUMOR, _evidence())
+    assert len(harness.llm_calls) == 2
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [lambda: "error", lambda: httpx.ConnectError("connection refused"), lambda: NCBIHTTPError()],
+    ids=["error-body", "network", "http-status"],
+)
+async def test_hard_pubmed_error_is_not_retried_or_cached(monkeypatch, fake_redis, incomplete_policy, failure):
+    sleeps = []
+    calls = _ncbi(monkeypatch, efetch_text=RB1_ARTICLE_XML, sleeps=sleeps,
+                  esearch_page=_rb1_only(lambda attempt: failure()))
+    harness = Harness(monkeypatch, real_partner_lookup=True)
+
+    first = await gfo.classify_fusion_oncogenicity(_parsed(), TUMOR, _evidence())
+
+    assert set(_rb1_terms(calls).values()) == {1} and sleeps == []  # hard errors get no incomplete-retries
+    assert "RB1 fusion-partner precedent (lookup failed)" in harness.llm_calls[0]["user"]
+    assert not any("PubMed returned incomplete results" in w for w in first.warnings)
+    assert fake_redis.keys_with_prefix("fusion_gfo:") == []
+    assert all("RB1" not in key for key in fake_redis.keys_with_prefix("fusion_partner_evidence:"))
+    assert all("RB1" not in key for key in fake_redis.keys_with_prefix("pubmed:esearch"))
+
+    await gfo.classify_fusion_oncogenicity(_parsed(), TUMOR, _evidence())
+    assert set(_rb1_terms(calls).values()) == {2} and len(harness.llm_calls) == 2  # retried next call
+
+
+def NCBIHTTPError():
+    request = httpx.Request("POST", "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi")
+    return httpx.HTTPStatusError("503", request=request, response=httpx.Response(503, request=request))
+
+
+async def test_exact_pair_incomplete_search_is_accepted_and_reported(monkeypatch, fake_redis, incomplete_policy):
+    from src.pipeline import literature
+
+    calls = _ncbi(monkeypatch, efetch_text=RB1_ARTICLE_XML, esearch_page=lambda term, attempt: (2, []))
+
+    async def no_aliases(*genes):
+        return [], []
+
+    monkeypatch.setattr(literature, "resolve_fusion_partner_aliases", no_aliases)
+
+    first = await literature.retrieve_fusion_evidence("ZNF708::RB1", tumor_type=TUMOR, strict=True)
     searches = calls["esearch"]
-    second = await gfo.classify_fusion_oncogenicity(_parsed(), TUMOR, _evidence())
+    second = await literature.retrieve_fusion_evidence("ZNF708::RB1", tumor_type=TUMOR, strict=True)
 
-    assert searches > 0 and calls["esearch"] == 2 * searches
-    assert "RB1 fusion-partner precedent (lookup failed)" in harness.llm_calls[0]["user"]
-    assert first == second
-    for prefix in ("fusion_gfo:", "fusion_partner_evidence:", "pubmed:esearch", "pubmed:efetch"):
-        assert fake_redis.keys_with_prefix(prefix) == [], prefix
-
-
-# B3''(b): every requested PMID must come back, before abstract/retraction filtering.
-async def test_efetch_missing_requested_pmid_is_not_cached_and_is_retried(monkeypatch, fake_redis):
-    calls = _ncbi(monkeypatch, efetch_text='<?xml version="1.0"?><PubmedArticleSet/>')
-    harness = Harness(monkeypatch, real_partner_lookup=True)
-
-    first = await gfo.classify_fusion_oncogenicity(_parsed(), TUMOR, _evidence())
-    fetches = calls["efetch"]
-    second = await gfo.classify_fusion_oncogenicity(_parsed(), TUMOR, _evidence())
-
-    assert fetches > 0 and calls["efetch"] == 2 * fetches
-    assert "RB1 fusion-partner precedent (lookup failed)" in harness.llm_calls[0]["user"]
-    assert "No fusion precedent retrieved" not in harness.llm_calls[0]["user"]
-    assert first == second
-    for prefix in ("fusion_gfo:", "fusion_partner_evidence:", "pubmed:efetch"):
-        assert fake_redis.keys_with_prefix(prefix) == [], prefix
-    # Only the complete, validated search pages are cached; they are not negative evidence.
-    assert all(key.startswith("pubmed:esearch:strict:") for key in fake_redis.keys_with_prefix("pubmed:esearch"))
+    assert set(calls["terms"].values()) == {3} and calls["esearch"] == searches  # cached after acceptance
+    for result in (first, second):
+        assert result.retrieval_status == "ok" and result.retrieved_count == 0 and not result.partial
+        assert result._pubmed_warnings == [
+            "PubMed returned incomplete results for a PubMed search after 2 retries; treated as no result."
+        ]
+        assert "pubmed_incomplete" not in result.model_dump()  # API payload unchanged
+    assert _ttl(fake_redis, "fusion_evidence:") == {INCOMPLETE_TTL}
+    warnings = gfo.pubmed_incomplete_warnings(second, {})
+    assert warnings == [f"Exact-pair evidence: {second._pubmed_warnings[0]}"]
 
 
 async def test_efetch_coverage_counts_articles_without_abstracts(monkeypatch, fake_redis):
@@ -1065,7 +1224,7 @@ async def test_efetch_coverage_counts_articles_without_abstracts(monkeypatch, fa
     # Returned but filtered out for lacking an abstract: covered, so a real (cacheable) result.
     records = await literature._efetch([RB1_PMID], object(), strict=True)
     assert records == []
-    assert fake_redis.keys_with_prefix("pubmed:efetch:strict:v2:")
+    assert fake_redis.keys_with_prefix("pubmed:efetch:strict:v3:")
 
 
 # B4'': CIViC counts as fusion precedent only when it describes a fusion.
