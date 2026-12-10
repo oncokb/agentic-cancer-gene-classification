@@ -1,0 +1,1106 @@
+{
+  "scored": {
+    "scenario": "scored",
+    "total_points": 6,
+    "classification": "Likely oncogenic",
+    "criteria": [
+      {
+        "number": 1,
+        "code": "precedent",
+        "label": "Genes previously described in fusions",
+        "outcome": "partner_multiple_publications",
+        "points": 1,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "RB1 is described in multiple fusion publications.",
+        "evidence": [],
+        "evidence_sources": [
+          {
+            "text": "RB1 fusions reported in retinoblastoma cohorts.",
+            "source_type": "peer-reviewed publication",
+            "pmids": [
+              "11111111",
+              "22222222"
+            ],
+            "civic_entries": [
+              "civic:123"
+            ]
+          }
+        ],
+        "pmids": [
+          "11111111"
+        ],
+        "inputs": {},
+        "model_claim": null
+      },
+      {
+        "number": 2,
+        "code": "orientation",
+        "label": "Previously described partner orientation",
+        "outcome": "one",
+        "points": 1,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "RB1 is 3′ as previously described.",
+        "evidence": [],
+        "evidence_sources": [
+          {
+            "text": "RB1 seen as 3′ partner in a case.",
+            "source_type": "case report",
+            "pmids": [
+              "33333333"
+            ],
+            "civic_entries": []
+          }
+        ],
+        "pmids": [],
+        "inputs": {},
+        "model_claim": null
+      },
+      {
+        "number": 3,
+        "code": "junction_exons",
+        "label": "Previously described junction exons",
+        "outcome": "one",
+        "points": 1,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "RB1 exon 3 junction reported before.",
+        "evidence": [],
+        "evidence_sources": [
+          {
+            "text": "Exon-level record.",
+            "source_type": "database",
+            "pmids": [],
+            "civic_entries": [
+              "civic:456"
+            ]
+          }
+        ],
+        "pmids": [],
+        "inputs": {},
+        "model_claim": null
+      },
+      {
+        "number": 4,
+        "code": "consequence",
+        "label": "Consequence consistent with partner function",
+        "outcome": "one",
+        "points": 1,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "Loss of RB1 function is consistent with a tumor suppressor.",
+        "evidence": [],
+        "evidence_sources": [
+          {
+            "text": "Preprint describing RB1 truncation.",
+            "source_type": "preprint",
+            "pmids": [
+              "44444444"
+            ],
+            "civic_entries": []
+          }
+        ],
+        "pmids": [],
+        "inputs": {},
+        "model_claim": null
+      },
+      {
+        "number": 5,
+        "code": "frame",
+        "label": "Reading frame matches at least one partner",
+        "outcome": "yes",
+        "points": 1,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "Observed frame: in-frame. Reported partner frames: RB1: in-frame. The observed frame matches a reported partner frame.",
+        "evidence": [],
+        "evidence_sources": [],
+        "pmids": [],
+        "inputs": {
+          "observed_frame_status": "in-frame",
+          "prior_frames_by_partner": {
+            "RB1": [
+              "in-frame"
+            ]
+          }
+        },
+        "model_claim": null
+      },
+      {
+        "number": 6,
+        "code": "neoplasm",
+        "label": "Fusion or partner described in this neoplasm",
+        "outcome": "multiple_neoplasms",
+        "points": 1,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "RB1 fusions occur in several neoplasms.",
+        "evidence": [],
+        "evidence_sources": [],
+        "pmids": [],
+        "inputs": {},
+        "model_claim": null
+      },
+      {
+        "number": 7,
+        "code": "read_through",
+        "label": "Genes adjacent and transcribed in the same direction",
+        "outcome": "no",
+        "points": 0,
+        "strict_points": null,
+        "method": "deterministic",
+        "rationale": "The partners are on different chromosomes. The panel has no formal definition of adjacent. The configured cutoff of 200,000 bp is provisional and arbitrary.",
+        "evidence": [],
+        "evidence_sources": [],
+        "pmids": [],
+        "inputs": {
+          "cutoff_bp": 200000,
+          "half_life_bp": 200000,
+          "distance_bp": null,
+          "chrom": null,
+          "strand": null
+        },
+        "model_claim": null
+      },
+      {
+        "number": 8,
+        "code": "partner_similarity",
+        "label": "Novel partner functionally similar to known partners",
+        "outcome": "n/a",
+        "points": 0,
+        "strict_points": null,
+        "method": "llm",
+        "rationale": "Both partners are known.",
+        "evidence": [],
+        "evidence_sources": [],
+        "pmids": [],
+        "inputs": {},
+        "model_claim": null
+      }
+    ],
+    "qualitative_assessment": null,
+    "unscored_reason": null,
+    "evidence_gaps": [],
+    "rubric_version": "vicc-gfo-draft-2026-12-04@fusion-annotation-7e65eb3",
+    "warnings": [
+      "PubMed responses accepted as incomplete after retries."
+    ],
+    "scored_input": null
+  },
+  "xss": {
+    "scenario": "scored",
+    "total_points": 6,
+    "classification": "Likely oncogenic",
+    "criteria": [
+      {
+        "number": 1,
+        "code": "precedent",
+        "label": "Genes previously described in fusions",
+        "outcome": "partner_multiple_publications",
+        "points": 1,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "<img src=x onerror=\"bad()\">",
+        "evidence": [],
+        "evidence_sources": [
+          {
+            "text": "<img src=x onerror=\"bad()\">",
+            "source_type": "peer-reviewed publication",
+            "pmids": [
+              "11111111",
+              "22222222"
+            ],
+            "civic_entries": [
+              "civic:123"
+            ]
+          }
+        ],
+        "pmids": [
+          "11111111"
+        ],
+        "inputs": {},
+        "model_claim": null
+      },
+      {
+        "number": 2,
+        "code": "orientation",
+        "label": "Previously described partner orientation",
+        "outcome": "one",
+        "points": 1,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "RB1 is 3′ as previously described.",
+        "evidence": [],
+        "evidence_sources": [
+          {
+            "text": "RB1 seen as 3′ partner in a case.",
+            "source_type": "case report",
+            "pmids": [
+              "33333333"
+            ],
+            "civic_entries": []
+          }
+        ],
+        "pmids": [],
+        "inputs": {},
+        "model_claim": null
+      },
+      {
+        "number": 3,
+        "code": "junction_exons",
+        "label": "Previously described junction exons",
+        "outcome": "one",
+        "points": 1,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "RB1 exon 3 junction reported before.",
+        "evidence": [],
+        "evidence_sources": [
+          {
+            "text": "Exon-level record.",
+            "source_type": "database",
+            "pmids": [],
+            "civic_entries": [
+              "civic:456"
+            ]
+          }
+        ],
+        "pmids": [],
+        "inputs": {},
+        "model_claim": null
+      },
+      {
+        "number": 4,
+        "code": "consequence",
+        "label": "Consequence consistent with partner function",
+        "outcome": "one",
+        "points": 1,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "Loss of RB1 function is consistent with a tumor suppressor.",
+        "evidence": [],
+        "evidence_sources": [
+          {
+            "text": "Preprint describing RB1 truncation.",
+            "source_type": "preprint",
+            "pmids": [
+              "44444444"
+            ],
+            "civic_entries": []
+          }
+        ],
+        "pmids": [],
+        "inputs": {},
+        "model_claim": null
+      },
+      {
+        "number": 5,
+        "code": "frame",
+        "label": "Reading frame matches at least one partner",
+        "outcome": "yes",
+        "points": 1,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "Observed frame: in-frame. Reported partner frames: RB1: in-frame. The observed frame matches a reported partner frame.",
+        "evidence": [],
+        "evidence_sources": [],
+        "pmids": [],
+        "inputs": {
+          "observed_frame_status": "in-frame",
+          "prior_frames_by_partner": {
+            "RB1": [
+              "in-frame"
+            ]
+          }
+        },
+        "model_claim": null
+      },
+      {
+        "number": 6,
+        "code": "neoplasm",
+        "label": "Fusion or partner described in this neoplasm",
+        "outcome": "multiple_neoplasms",
+        "points": 1,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "RB1 fusions occur in several neoplasms.",
+        "evidence": [],
+        "evidence_sources": [],
+        "pmids": [],
+        "inputs": {},
+        "model_claim": null
+      },
+      {
+        "number": 7,
+        "code": "read_through",
+        "label": "Genes adjacent and transcribed in the same direction",
+        "outcome": "no",
+        "points": 0,
+        "strict_points": null,
+        "method": "deterministic",
+        "rationale": "The partners are on different chromosomes. The panel has no formal definition of adjacent. The configured cutoff of 200,000 bp is provisional and arbitrary.",
+        "evidence": [],
+        "evidence_sources": [],
+        "pmids": [],
+        "inputs": {
+          "cutoff_bp": 200000,
+          "half_life_bp": 200000,
+          "distance_bp": null,
+          "chrom": null,
+          "strand": null
+        },
+        "model_claim": null
+      },
+      {
+        "number": 8,
+        "code": "partner_similarity",
+        "label": "Novel partner functionally similar to known partners",
+        "outcome": "n/a",
+        "points": 0,
+        "strict_points": null,
+        "method": "llm",
+        "rationale": "Both partners are known.",
+        "evidence": [],
+        "evidence_sources": [],
+        "pmids": [],
+        "inputs": {},
+        "model_claim": null
+      }
+    ],
+    "qualitative_assessment": null,
+    "unscored_reason": null,
+    "evidence_gaps": [],
+    "rubric_version": "vicc-gfo-draft-2026-12-04@fusion-annotation-7e65eb3",
+    "warnings": [
+      "<img src=x onerror=\"bad()\">"
+    ],
+    "scored_input": null
+  },
+  "qualitative": {
+    "scenario": "qualitative",
+    "total_points": null,
+    "classification": null,
+    "criteria": [
+      {
+        "number": 1,
+        "code": "precedent",
+        "label": "Genes previously described in fusions",
+        "outcome": "partner_multiple_publications",
+        "points": 0,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "RB1 is described in multiple fusion publications.",
+        "evidence": [],
+        "evidence_sources": [
+          {
+            "text": "RB1 fusions reported in retinoblastoma cohorts.",
+            "source_type": "peer-reviewed publication",
+            "pmids": [
+              "11111111",
+              "22222222"
+            ],
+            "civic_entries": [
+              "civic:123"
+            ]
+          }
+        ],
+        "pmids": [
+          "11111111"
+        ],
+        "inputs": {
+          "informational_points": 1
+        },
+        "model_claim": null
+      },
+      {
+        "number": 2,
+        "code": "orientation",
+        "label": "Previously described partner orientation",
+        "outcome": "one",
+        "points": 0,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "RB1 is 3′ as previously described.",
+        "evidence": [],
+        "evidence_sources": [
+          {
+            "text": "RB1 seen as 3′ partner in a case.",
+            "source_type": "case report",
+            "pmids": [
+              "33333333"
+            ],
+            "civic_entries": []
+          }
+        ],
+        "pmids": [],
+        "inputs": {
+          "informational_points": 1
+        },
+        "model_claim": null
+      },
+      {
+        "number": 3,
+        "code": "junction_exons",
+        "label": "Previously described junction exons",
+        "outcome": "one",
+        "points": 0,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "RB1 exon 3 junction reported before.",
+        "evidence": [],
+        "evidence_sources": [
+          {
+            "text": "Exon-level record.",
+            "source_type": "database",
+            "pmids": [],
+            "civic_entries": [
+              "civic:456"
+            ]
+          }
+        ],
+        "pmids": [],
+        "inputs": {
+          "informational_points": 1
+        },
+        "model_claim": null
+      },
+      {
+        "number": 4,
+        "code": "consequence",
+        "label": "Consequence consistent with partner function",
+        "outcome": "one",
+        "points": 0,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "Loss of RB1 function is consistent with a tumor suppressor.",
+        "evidence": [],
+        "evidence_sources": [
+          {
+            "text": "Preprint describing RB1 truncation.",
+            "source_type": "preprint",
+            "pmids": [
+              "44444444"
+            ],
+            "civic_entries": []
+          }
+        ],
+        "pmids": [],
+        "inputs": {
+          "informational_points": 1
+        },
+        "model_claim": null
+      },
+      {
+        "number": 5,
+        "code": "frame",
+        "label": "Reading frame matches at least one partner",
+        "outcome": "yes",
+        "points": 0,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "Observed frame: in-frame. Reported partner frames: RB1: in-frame. The observed frame matches a reported partner frame.",
+        "evidence": [],
+        "evidence_sources": [],
+        "pmids": [],
+        "inputs": {
+          "observed_frame_status": "in-frame",
+          "prior_frames_by_partner": {
+            "RB1": [
+              "in-frame"
+            ]
+          },
+          "informational_points": 1
+        },
+        "model_claim": null
+      },
+      {
+        "number": 6,
+        "code": "neoplasm",
+        "label": "Fusion or partner described in this neoplasm",
+        "outcome": "multiple_neoplasms",
+        "points": 0,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "RB1 fusions occur in several neoplasms.",
+        "evidence": [],
+        "evidence_sources": [],
+        "pmids": [],
+        "inputs": {
+          "informational_points": 1
+        },
+        "model_claim": null
+      },
+      {
+        "number": 7,
+        "code": "read_through",
+        "label": "Genes adjacent and transcribed in the same direction",
+        "outcome": "no",
+        "points": 0,
+        "strict_points": null,
+        "method": "deterministic",
+        "rationale": "The partners are on different chromosomes. The panel has no formal definition of adjacent. The configured cutoff of 200,000 bp is provisional and arbitrary.",
+        "evidence": [],
+        "evidence_sources": [],
+        "pmids": [],
+        "inputs": {
+          "cutoff_bp": 200000,
+          "half_life_bp": 200000,
+          "distance_bp": null,
+          "chrom": null,
+          "strand": null,
+          "informational_points": 0
+        },
+        "model_claim": null
+      },
+      {
+        "number": 8,
+        "code": "partner_similarity",
+        "label": "Novel partner functionally similar to known partners",
+        "outcome": "n/a",
+        "points": 0,
+        "strict_points": null,
+        "method": "llm",
+        "rationale": "Both partners are known.",
+        "evidence": [],
+        "evidence_sources": [],
+        "pmids": [],
+        "inputs": {
+          "informational_points": 0
+        },
+        "model_claim": null
+      }
+    ],
+    "qualitative_assessment": "Neither partner is a known fusion partner; ZNF708 is a zinc-finger gene.",
+    "unscored_reason": null,
+    "evidence_gaps": [],
+    "rubric_version": "vicc-gfo-draft-2026-12-04@fusion-annotation-7e65eb3",
+    "warnings": [],
+    "scored_input": null
+  },
+  "unscored": {
+    "scenario": "unscored",
+    "total_points": null,
+    "classification": null,
+    "criteria": [
+      {
+        "number": 1,
+        "code": "precedent",
+        "label": "Genes previously described in fusions",
+        "outcome": "unknown",
+        "points": 0,
+        "strict_points": null,
+        "method": "deterministic",
+        "rationale": "No evaluation was supplied.",
+        "evidence": [],
+        "evidence_sources": [],
+        "pmids": [],
+        "inputs": {
+          "informational_points": 0
+        },
+        "model_claim": null
+      },
+      {
+        "number": 2,
+        "code": "orientation",
+        "label": "Previously described partner orientation",
+        "outcome": "unknown",
+        "points": 0,
+        "strict_points": null,
+        "method": "deterministic",
+        "rationale": "No evaluation was supplied.",
+        "evidence": [],
+        "evidence_sources": [],
+        "pmids": [],
+        "inputs": {
+          "informational_points": 0
+        },
+        "model_claim": null
+      },
+      {
+        "number": 3,
+        "code": "junction_exons",
+        "label": "Previously described junction exons",
+        "outcome": "unknown",
+        "points": 0,
+        "strict_points": null,
+        "method": "deterministic",
+        "rationale": "No evaluation was supplied.",
+        "evidence": [],
+        "evidence_sources": [],
+        "pmids": [],
+        "inputs": {
+          "informational_points": 0
+        },
+        "model_claim": null
+      },
+      {
+        "number": 4,
+        "code": "consequence",
+        "label": "Consequence consistent with partner function",
+        "outcome": "unknown",
+        "points": 0,
+        "strict_points": null,
+        "method": "deterministic",
+        "rationale": "No evaluation was supplied.",
+        "evidence": [],
+        "evidence_sources": [],
+        "pmids": [],
+        "inputs": {
+          "informational_points": 0
+        },
+        "model_claim": null
+      },
+      {
+        "number": 5,
+        "code": "frame",
+        "label": "Reading frame matches at least one partner",
+        "outcome": "unknown",
+        "points": 0,
+        "strict_points": null,
+        "method": "deterministic",
+        "rationale": "No evaluation was supplied.",
+        "evidence": [],
+        "evidence_sources": [],
+        "pmids": [],
+        "inputs": {
+          "informational_points": 0
+        },
+        "model_claim": null
+      },
+      {
+        "number": 6,
+        "code": "neoplasm",
+        "label": "Fusion or partner described in this neoplasm",
+        "outcome": "unknown",
+        "points": 0,
+        "strict_points": null,
+        "method": "deterministic",
+        "rationale": "No evaluation was supplied.",
+        "evidence": [],
+        "evidence_sources": [],
+        "pmids": [],
+        "inputs": {
+          "informational_points": 0
+        },
+        "model_claim": null
+      },
+      {
+        "number": 7,
+        "code": "read_through",
+        "label": "Genes adjacent and transcribed in the same direction",
+        "outcome": "unknown",
+        "points": 0,
+        "strict_points": null,
+        "method": "deterministic",
+        "rationale": "No evaluation was supplied.",
+        "evidence": [],
+        "evidence_sources": [],
+        "pmids": [],
+        "inputs": {
+          "informational_points": 0
+        },
+        "model_claim": null
+      },
+      {
+        "number": 8,
+        "code": "partner_similarity",
+        "label": "Novel partner functionally similar to known partners",
+        "outcome": "unknown",
+        "points": 0,
+        "strict_points": null,
+        "method": "deterministic",
+        "rationale": "No evaluation was supplied.",
+        "evidence": [],
+        "evidence_sources": [],
+        "pmids": [],
+        "inputs": {
+          "informational_points": 0
+        },
+        "model_claim": null
+      }
+    ],
+    "qualitative_assessment": null,
+    "unscored_reason": "Germline or normal-tissue fusion: GFO scores somatic fusions only.",
+    "evidence_gaps": [
+      "Genes previously described in fusions"
+    ],
+    "rubric_version": "vicc-gfo-draft-2026-12-04@fusion-annotation-7e65eb3",
+    "warnings": [],
+    "scored_input": null
+  },
+  "model_claim": {
+    "scenario": "scored",
+    "total_points": 5,
+    "classification": "VUS",
+    "criteria": [
+      {
+        "number": 1,
+        "code": "precedent",
+        "label": "Genes previously described in fusions",
+        "outcome": "unknown",
+        "points": 0,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "Not scored: evidence lookup failed (PubMed). The model's answer is kept in model_claim.",
+        "evidence": [],
+        "evidence_sources": [],
+        "pmids": [],
+        "inputs": {},
+        "model_claim": {
+          "outcome": "pair_multiple_publications",
+          "rationale": "Model thinks the pair is well described.",
+          "evidence": [],
+          "evidence_sources": [],
+          "pmids": [
+            "55555555"
+          ]
+        }
+      },
+      {
+        "number": 2,
+        "code": "orientation",
+        "label": "Previously described partner orientation",
+        "outcome": "one",
+        "points": 1,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "RB1 is 3′ as previously described.",
+        "evidence": [],
+        "evidence_sources": [
+          {
+            "text": "RB1 seen as 3′ partner in a case.",
+            "source_type": "case report",
+            "pmids": [
+              "33333333"
+            ],
+            "civic_entries": []
+          }
+        ],
+        "pmids": [],
+        "inputs": {},
+        "model_claim": null
+      },
+      {
+        "number": 3,
+        "code": "junction_exons",
+        "label": "Previously described junction exons",
+        "outcome": "one",
+        "points": 1,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "RB1 exon 3 junction reported before.",
+        "evidence": [],
+        "evidence_sources": [
+          {
+            "text": "Exon-level record.",
+            "source_type": "database",
+            "pmids": [],
+            "civic_entries": [
+              "civic:456"
+            ]
+          }
+        ],
+        "pmids": [],
+        "inputs": {},
+        "model_claim": null
+      },
+      {
+        "number": 4,
+        "code": "consequence",
+        "label": "Consequence consistent with partner function",
+        "outcome": "one",
+        "points": 1,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "Loss of RB1 function is consistent with a tumor suppressor.",
+        "evidence": [],
+        "evidence_sources": [
+          {
+            "text": "Preprint describing RB1 truncation.",
+            "source_type": "preprint",
+            "pmids": [
+              "44444444"
+            ],
+            "civic_entries": []
+          }
+        ],
+        "pmids": [],
+        "inputs": {},
+        "model_claim": null
+      },
+      {
+        "number": 5,
+        "code": "frame",
+        "label": "Reading frame matches at least one partner",
+        "outcome": "yes",
+        "points": 1,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "Observed frame: in-frame. Reported partner frames: RB1: in-frame. The observed frame matches a reported partner frame.",
+        "evidence": [],
+        "evidence_sources": [],
+        "pmids": [],
+        "inputs": {
+          "observed_frame_status": "in-frame",
+          "prior_frames_by_partner": {
+            "RB1": [
+              "in-frame"
+            ]
+          }
+        },
+        "model_claim": null
+      },
+      {
+        "number": 6,
+        "code": "neoplasm",
+        "label": "Fusion or partner described in this neoplasm",
+        "outcome": "multiple_neoplasms",
+        "points": 1,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "RB1 fusions occur in several neoplasms.",
+        "evidence": [],
+        "evidence_sources": [],
+        "pmids": [],
+        "inputs": {},
+        "model_claim": null
+      },
+      {
+        "number": 7,
+        "code": "read_through",
+        "label": "Genes adjacent and transcribed in the same direction",
+        "outcome": "no",
+        "points": 0,
+        "strict_points": null,
+        "method": "deterministic",
+        "rationale": "The partners are on different chromosomes. The panel has no formal definition of adjacent. The configured cutoff of 200,000 bp is provisional and arbitrary.",
+        "evidence": [],
+        "evidence_sources": [],
+        "pmids": [],
+        "inputs": {
+          "cutoff_bp": 200000,
+          "half_life_bp": 200000,
+          "distance_bp": null,
+          "chrom": null,
+          "strand": null
+        },
+        "model_claim": null
+      },
+      {
+        "number": 8,
+        "code": "partner_similarity",
+        "label": "Novel partner functionally similar to known partners",
+        "outcome": "n/a",
+        "points": 0,
+        "strict_points": null,
+        "method": "llm",
+        "rationale": "Both partners are known.",
+        "evidence": [],
+        "evidence_sources": [],
+        "pmids": [],
+        "inputs": {},
+        "model_claim": null
+      }
+    ],
+    "qualitative_assessment": null,
+    "unscored_reason": null,
+    "evidence_gaps": [
+      "Genes previously described in fusions"
+    ],
+    "rubric_version": "vicc-gfo-draft-2026-12-04@fusion-annotation-7e65eb3",
+    "warnings": [
+      "PubMed responses accepted as incomplete after retries."
+    ],
+    "scored_input": null
+  },
+  "readthrough_decay": {
+    "scenario": "scored",
+    "total_points": 3.171573,
+    "classification": "VUS",
+    "criteria": [
+      {
+        "number": 1,
+        "code": "precedent",
+        "label": "Genes previously described in fusions",
+        "outcome": "partner_multiple_publications",
+        "points": 1,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "RB1 is described in multiple fusion publications.",
+        "evidence": [],
+        "evidence_sources": [
+          {
+            "text": "RB1 fusions reported in retinoblastoma cohorts.",
+            "source_type": "peer-reviewed publication",
+            "pmids": [
+              "11111111",
+              "22222222"
+            ],
+            "civic_entries": [
+              "civic:123"
+            ]
+          }
+        ],
+        "pmids": [
+          "11111111"
+        ],
+        "inputs": {},
+        "model_claim": null
+      },
+      {
+        "number": 2,
+        "code": "orientation",
+        "label": "Previously described partner orientation",
+        "outcome": "one",
+        "points": 1,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "RB1 is 3′ as previously described.",
+        "evidence": [],
+        "evidence_sources": [
+          {
+            "text": "RB1 seen as 3′ partner in a case.",
+            "source_type": "case report",
+            "pmids": [
+              "33333333"
+            ],
+            "civic_entries": []
+          }
+        ],
+        "pmids": [],
+        "inputs": {},
+        "model_claim": null
+      },
+      {
+        "number": 3,
+        "code": "junction_exons",
+        "label": "Previously described junction exons",
+        "outcome": "one",
+        "points": 1,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "RB1 exon 3 junction reported before.",
+        "evidence": [],
+        "evidence_sources": [
+          {
+            "text": "Exon-level record.",
+            "source_type": "database",
+            "pmids": [],
+            "civic_entries": [
+              "civic:456"
+            ]
+          }
+        ],
+        "pmids": [],
+        "inputs": {},
+        "model_claim": null
+      },
+      {
+        "number": 4,
+        "code": "consequence",
+        "label": "Consequence consistent with partner function",
+        "outcome": "one",
+        "points": 1,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "Loss of RB1 function is consistent with a tumor suppressor.",
+        "evidence": [],
+        "evidence_sources": [
+          {
+            "text": "Preprint describing RB1 truncation.",
+            "source_type": "preprint",
+            "pmids": [
+              "44444444"
+            ],
+            "civic_entries": []
+          }
+        ],
+        "pmids": [],
+        "inputs": {},
+        "model_claim": null
+      },
+      {
+        "number": 5,
+        "code": "frame",
+        "label": "Reading frame matches at least one partner",
+        "outcome": "yes",
+        "points": 1,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "Observed frame: in-frame. Reported partner frames: RB1: in-frame. The observed frame matches a reported partner frame.",
+        "evidence": [],
+        "evidence_sources": [],
+        "pmids": [],
+        "inputs": {
+          "observed_frame_status": "in-frame",
+          "prior_frames_by_partner": {
+            "RB1": [
+              "in-frame"
+            ]
+          }
+        },
+        "model_claim": null
+      },
+      {
+        "number": 6,
+        "code": "neoplasm",
+        "label": "Fusion or partner described in this neoplasm",
+        "outcome": "multiple_neoplasms",
+        "points": 1,
+        "strict_points": null,
+        "method": "evidence",
+        "rationale": "RB1 fusions occur in several neoplasms.",
+        "evidence": [],
+        "evidence_sources": [],
+        "pmids": [],
+        "inputs": {},
+        "model_claim": null
+      },
+      {
+        "number": 7,
+        "code": "read_through",
+        "label": "Genes adjacent and transcribed in the same direction",
+        "outcome": "yes",
+        "points": -2.828427,
+        "strict_points": 0,
+        "method": "deterministic",
+        "rationale": "The partners are in transcription order with a gap of 300,000 bp. The panel has no formal definition of adjacent. The configured cutoff of 200,000 bp is provisional and arbitrary.",
+        "evidence": [],
+        "evidence_sources": [],
+        "pmids": [],
+        "inputs": {
+          "cutoff_bp": 200000,
+          "half_life_bp": 200000,
+          "distance_bp": 300000,
+          "chrom": "13",
+          "strand": 1
+        },
+        "model_claim": null
+      },
+      {
+        "number": 8,
+        "code": "partner_similarity",
+        "label": "Novel partner functionally similar to known partners",
+        "outcome": "n/a",
+        "points": 0,
+        "strict_points": null,
+        "method": "llm",
+        "rationale": "Both partners are known.",
+        "evidence": [],
+        "evidence_sources": [],
+        "pmids": [],
+        "inputs": {},
+        "model_claim": null
+      }
+    ],
+    "qualitative_assessment": null,
+    "unscored_reason": null,
+    "evidence_gaps": [],
+    "rubric_version": "vicc-gfo-draft-2026-12-04@fusion-annotation-7e65eb3",
+    "warnings": [
+      "PubMed responses accepted as incomplete after retries."
+    ],
+    "scored_input": null
+  }
+}

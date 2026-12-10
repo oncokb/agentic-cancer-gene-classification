@@ -948,15 +948,58 @@ function setRunning(isRunning) {
   elements.runButton.textContent = isRunning ? "Running..." : "Run";
   elements.runButton.disabled = isRunning;
   syncRerunControls();
+  updateExportState();
 }
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// Export locks, one predicate per export kind; updateExportState consults
+// them on every call, so no caller (tab switch, format change, polling
+// render) can unlock an export mid-job.
+// An annotation run/rerun locks every export (as before GFO).
+function annotationRunPending() {
+  return Boolean(state.isRunning);
+}
+
+// A background fusion-evidence job, single-fusion re-run or retry locks only
+// the fusion-evidence CSV/JSON export on the Fusion evidence tab, whose data
+// is partial while it runs. Gene CSV/JSON/PDF are never locked by it, so a
+// stalled job cannot block them.
+function fusionEvidenceExportPending() {
+  return state.fusionEvidenceStatus === "running";
+}
+
+// The file an annotation-result export of `format` would write right now:
+// "fusion-csv" | "fusion-json" | "gene-csv" | "gene-json" | "gene-pdf" | null.
+// The ONE rule shared by updateExportState (the lock) and exportSelectedFormat
+// / exportCsv (the download), so the lock always applies to the file written.
+// On the Fusion evidence tab with fusion rows, CSV writes fusion_evidence.csv
+// and JSON the whole result with its fusion evidence; otherwise CSV/JSON/PDF
+// are the gene exports, which need gene annotations.
+function exportTarget(rawFormat) {
+  // The format <select> always holds csv/json/pdf; anything else is read as
+  // its default first option, JSON (as the lock treated it before).
+  const format = ["csv", "json", "pdf"].includes(rawFormat) ? rawFormat : "json";
+  const result = state.currentResult;
+  if (!result) return null;
+  const hasFusionRows = Boolean(result.fusion_evidence?.length);
+  const hasGenes = Boolean(result.annotations?.length);
+  const fusionTab = state.resultsViewMode === "fusion" && hasFusionRows;
+  if (format === "csv") return fusionTab ? "fusion-csv" : hasGenes ? "gene-csv" : null;
+  if (format === "json") return fusionTab ? "fusion-json" : hasGenes ? "gene-json" : null;
+  return hasGenes ? "gene-pdf" : null;
+}
+
+function exportTargetLocked(target) {
+  if (annotationRunPending()) return true;
+  return String(target).startsWith("fusion-") && fusionEvidenceExportPending();
+}
+
 function updateExportState({ annotationExportDisabled = false } = {}) {
   const isBenchmark = state.currentView === "benchmark";
-  const hasAnnotationExport = Boolean(state.currentResult?.annotations?.length);
+  const target = exportTarget(elements.exportFormat.value);
   const hasBenchmarkExport = Boolean(state.currentBenchmark);
   const csvOption = elements.exportFormat.querySelector('option[value="csv"]');
 
@@ -967,7 +1010,7 @@ function updateExportState({ annotationExportDisabled = false } = {}) {
 
   elements.exportButton.disabled = isBenchmark
     ? !hasBenchmarkExport
-    : annotationExportDisabled || !hasAnnotationExport;
+    : annotationExportDisabled === true || !target || exportTargetLocked(target);
 }
 
 function renderLoadingState(message) {
@@ -2496,6 +2539,8 @@ function switchResultsView(mode) {
   state.resultsViewMode = mode;
   uiTrack().event({ type: "open", surface: "global", section: "tab", item_id: mode });
   uiTrack().setActiveTab(mode);
+  // The Fusion evidence tab can enable export for fusion-only results.
+  updateExportState();
   elements.tabResultsView.classList.toggle("active", mode === "results");
   elements.tabFusionEvidenceView.classList.toggle("active", mode === "fusion");
   elements.tabNoResultView.classList.toggle("active", mode === "noresult");
@@ -2514,7 +2559,6 @@ function renderAnnotationResult(result) {
   const hiddenAnnotations = allAnnotations.filter((a) => a.insufficient_evidence);
   const fusionEvidence = result.fusion_evidence || [];
   const showFusionTab = fusionEvidence.length > 0 || state.fusionEvidenceStatus === "running";
-  updateExportState();
   elements.clearResults.disabled = false;
   elements.shareRun.disabled = !result.run_id;
 
@@ -2542,6 +2586,8 @@ function renderAnnotationResult(result) {
       : (showFusionTab ? "fusion" : "noresult");
   }
   uiTrack().setActiveTab(state.currentView === "annotate" ? state.resultsViewMode : state.currentView);
+  // After the view mode is settled: export availability depends on the tab.
+  updateExportState();
   elements.tabResultsView.classList.toggle("active", state.resultsViewMode === "results");
   elements.tabFusionEvidenceView.classList.toggle("active", state.resultsViewMode === "fusion");
   elements.tabNoResultView.classList.toggle("active", state.resultsViewMode === "noresult");
@@ -3000,6 +3046,9 @@ function renderFusionEvidenceCard(item) {
   const interpretation = appendFusionText(card, "div", "field-row field-row-highlight");
   appendFusionText(interpretation, "span", "field-row-label", "Fusion interpretation");
   appendFusionText(interpretation, "div", "field-row-value", item.interpretation || "No interpretation available.");
+  // Absent when GFO scoring is off: render nothing so the card is unchanged.
+  const oncogenicity = renderFusionOncogenicity(item.oncogenicity);
+  if (oncogenicity) card.appendChild(oncogenicity);
   const curationSubject = fusionCurationSubject(item);
   const curationPanel = renderCurationPanel(curationSubject, item);
   if (curationPanel) header.after(curationPanel);
@@ -3057,6 +3106,232 @@ function renderFusionEvidenceCard(item) {
   const partnerPrecedent = renderFusionPartnerPrecedentForFusionEvidence(item);
   if (partnerPrecedent) evidence.appendChild(partnerPrecedent);
   return card;
+}
+
+// --- VICC Gene Fusion Oncogenicity (GFO) classification -------------------
+// Renders FusionEvidenceResult.oncogenicity (src/models/schema.py
+// FusionOncogenicityClassification). All model/evidence text goes through
+// textContent (appendFusionText); PMIDs use makePubMedLink without an abstract,
+// which builds its link with DOM properties only.
+const GFO_CLASS_STYLES = {
+  "Benign": "benign",
+  "Likely benign": "likely-benign",
+  "VUS": "vus",
+  "Likely oncogenic": "likely-oncogenic",
+  "Oncogenic": "oncogenic",
+};
+const GFO_SOURCE_LABELS = {
+  "peer-reviewed publication": "peer-reviewed",
+  "case report": "case report",
+  "database": "database",
+  "preprint": "preprint",
+};
+const GFO_PMID_PATTERN = /^\d{1,9}$/;
+const GFO_ADJACENCY_NOTE = "Adjacency cutoff is provisional — the VICC panel has not defined 'adjacent'.";
+const GFO_QUALITATIVE_LABEL = "Qualitative assessment — no class (neither partner previously described in fusions)";
+
+function gfoNumber(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return null;
+  // Criterion 7's decay can be fractional; never show float noise.
+  return Math.round(number * 100) / 100;
+}
+
+// Signed points for display: +2, −4 (true minus sign), 0. `ascii` uses "-" for exports.
+function formatGfoPoints(value, { ascii = false } = {}) {
+  const number = gfoNumber(value);
+  if (number === null) return "";
+  if (number === 0) return "0";
+  const magnitude = String(Math.abs(number));
+  return `${number > 0 ? "+" : ascii ? "-" : "−"}${magnitude}`;
+}
+
+function formatGfoTotal(value) {
+  const number = gfoNumber(value);
+  if (number === null) return "";
+  const text = number < 0 ? `−${Math.abs(number)}` : String(number);
+  return `${text} pt${Math.abs(number) === 1 ? "" : "s"}`;
+}
+
+function formatGfoBasePairs(value) {
+  const number = Number(value);
+  return value === null || value === undefined || !Number.isFinite(number)
+    ? "unavailable"
+    : `${Math.round(number).toLocaleString("en-US")} bp`;
+}
+
+function gfoOutcomeText(outcome) {
+  return String(outcome ?? "").replace(/_/g, " ");
+}
+
+function sortedGfoCriteria(oncogenicity) {
+  return [...(oncogenicity.criteria || [])].sort((a, b) => (a.number || 0) - (b.number || 0));
+}
+
+// The points a criterion would carry: the scored value, or the informational
+// value kept in inputs when the scenario zeroes display points.
+function gfoCriterionPointPair(criterion, scored) {
+  const inputs = criterion.inputs || {};
+  const points = scored ? criterion.points : inputs.informational_points;
+  let strict = scored ? criterion.strict_points : inputs.informational_strict_points;
+  if (strict === null || strict === undefined) strict = points;
+  return { points, strict };
+}
+
+function renderGfoStatus(section, oncogenicity) {
+  const status = appendFusionText(section, "div", "fusion-gfo-status");
+  if (oncogenicity.scenario === "scored") {
+    const style = GFO_CLASS_STYLES[oncogenicity.classification] || "unknown";
+    appendFusionText(status, "span", `review-badge fusion-gfo-badge gfo-class-${style}`,
+      `${oncogenicity.classification || "Unclassified"} · ${formatGfoTotal(oncogenicity.total_points)}`);
+  } else if (oncogenicity.scenario === "qualitative") {
+    appendFusionText(status, "span", "review-badge fusion-gfo-badge gfo-qualitative", GFO_QUALITATIVE_LABEL);
+  } else {
+    appendFusionText(status, "span", "review-badge fusion-gfo-badge gfo-unscored", "Not scored");
+  }
+  const version = appendFusionText(status, "span", "fusion-gfo-rubric subtle",
+    `Rubric ${oncogenicity.rubric_version || "unknown"}`);
+  version.title = `VICC GFO rubric version: ${oncogenicity.rubric_version || "unknown"}`;
+  if (oncogenicity.scenario === "qualitative" && oncogenicity.qualitative_assessment) {
+    appendFusionText(section, "p", "fusion-gfo-qualitative", oncogenicity.qualitative_assessment);
+  }
+  if (oncogenicity.scenario === "unscored") {
+    appendFusionText(section, "p", "fusion-gfo-unscored-reason",
+      `Reason: ${oncogenicity.unscored_reason || "No reason was given."}`);
+  }
+}
+
+function appendGfoEvidence(cell, sources, plainEvidence) {
+  const list = appendFusionText(cell, "ul", "fusion-gfo-evidence-list");
+  if (sources?.length) {
+    sources.forEach((source) => {
+      const entry = appendFusionText(list, "li", "fusion-gfo-evidence");
+      const type = source.source_type === "preprint" ? "preprint" : "context";
+      appendFusionText(entry, "span", `review-badge ${type} fusion-gfo-source`,
+        GFO_SOURCE_LABELS[source.source_type] || String(source.source_type || "unknown source"));
+      appendFusionText(entry, "span", "fusion-gfo-evidence-text", source.text || "");
+    });
+  } else {
+    (plainEvidence || []).forEach((text) => appendFusionText(list, "li", "fusion-gfo-evidence", text));
+  }
+  if (!list.children.length) appendFusionText(list, "li", "subtle", "—");
+}
+
+function appendGfoCitations(cell, pmidLists, civicEntries) {
+  const pmids = uniqueValues(pmidLists.flat().filter(Boolean).map(String));
+  const civic = uniqueValues((civicEntries || []).filter(Boolean).map(String));
+  if (pmids.length) {
+    const row = appendFusionText(cell, "div", "citation-link-list");
+    pmids.forEach((pmid) => {
+      // Only a real PMID becomes a link; anything else is shown as inert text.
+      if (GFO_PMID_PATTERN.test(pmid)) {
+        row.appendChild(makePubMedLink(pmid));
+      } else {
+        const invalid = appendFusionText(row, "span", "review-badge quality-warning fusion-gfo-invalid-pmid",
+          `Invalid PMID: ${pmid}`);
+        invalid.title = "Not a PubMed ID; not linked";
+      }
+    });
+  }
+  if (civic.length) appendFusionText(cell, "div", "fusion-gfo-civic", `CIViC: ${civic.join(", ")}`);
+  if (!pmids.length && !civic.length) appendFusionText(cell, "span", "subtle", "—");
+}
+
+function appendGfoFrameDetail(cell, criterion) {
+  const inputs = criterion.inputs || {};
+  const detail = appendFusionText(cell, "div", "fusion-gfo-detail fusion-gfo-frame");
+  appendFusionText(detail, "div", "", `Observed frame: ${inputs.observed_frame_status || "unknown"}`);
+  const priors = Object.entries(inputs.prior_frames_by_partner || {})
+    .map(([partner, frames]) => `${partner}: ${(Array.isArray(frames) ? frames : [frames]).join(", ")}`);
+  appendFusionText(detail, "div", "",
+    `Compared against previously reported frame(s): ${priors.length ? priors.join("; ") : "none reported"}`);
+}
+
+function appendGfoReadThroughDetail(cell, criterion, scored) {
+  const inputs = criterion.inputs || {};
+  const detail = appendFusionText(cell, "div", "fusion-gfo-detail fusion-gfo-readthrough");
+  appendFusionText(detail, "div", "", `Distance between genes: ${formatGfoBasePairs(inputs.distance_bp)}`);
+  appendFusionText(detail, "div", "", `Adjacency cutoff used: ${formatGfoBasePairs(inputs.cutoff_bp)}`);
+  const { points, strict } = gfoCriterionPointPair(criterion, scored);
+  if (points !== null && points !== undefined) {
+    appendFusionText(detail, "div", "",
+      `Decayed points: ${formatGfoPoints(points)} · strict-rubric value: ${formatGfoPoints(strict)}`);
+  }
+  appendFusionText(detail, "p", "fusion-gfo-provisional-note", GFO_ADJACENCY_NOTE);
+}
+
+function appendGfoModelClaim(cell, claim) {
+  const box = appendFusionText(cell, "div", "fusion-gfo-model-claim");
+  appendFusionText(box, "div", "fusion-gfo-model-claim-label",
+    `Model suggested: ${gfoOutcomeText(claim.outcome)} (not scored — evidence lookup failed)`);
+  if (claim.rationale) appendFusionText(box, "div", "", claim.rationale);
+  const pmids = uniqueValues([...(claim.pmids || []), ...(claim.evidence_sources || []).flatMap((s) => s.pmids || [])]);
+  if (pmids.length) appendFusionText(box, "div", "", `Model-cited PMIDs: ${pmids.join(", ")}`);
+}
+
+function renderGfoCriteriaTable(oncogenicity) {
+  const criteria = sortedGfoCriteria(oncogenicity);
+  if (!criteria.length) return null;
+  const scored = oncogenicity.scenario === "scored";
+  const details = document.createElement("details");
+  details.className = "clinical-actionability-breakdown fusion-gfo-breakdown";
+  uiTrack().details(details, { section: "gfo_criteria" });
+  appendFusionText(details, "summary", "clinical-actionability-breakdown-summary",
+    scored ? "Score derivation (criteria C1–C8)" : "Criteria (C1–C8, not scored)");
+  const wrap = appendFusionText(details, "div", "fusion-gfo-table-wrap");
+  const table = appendFusionText(wrap, "table", "fusion-gfo-criteria");
+  const headRow = appendFusionText(appendFusionText(table, "thead", ""), "tr", "");
+  ["Criterion", "Outcome", "Points", "Rationale", "Evidence", "PMIDs / CIViC"]
+    .forEach((label) => appendFusionText(headRow, "th", "", label));
+  const body = appendFusionText(table, "tbody", "");
+  criteria.forEach((criterion) => {
+    const row = appendFusionText(body, "tr", `fusion-gfo-criterion gfo-c${criterion.number}`);
+    const name = appendFusionText(row, "td", "fusion-gfo-name");
+    appendFusionText(name, "strong", "", `C${criterion.number}`);
+    appendFusionText(name, "span", "", ` ${criterion.label || criterion.code || ""}`);
+    appendFusionText(row, "td", "fusion-gfo-outcome", gfoOutcomeText(criterion.outcome));
+    const pointsCell = appendFusionText(row, "td", "fusion-gfo-points");
+    if (scored) {
+      const sign = gfoNumber(criterion.points);
+      pointsCell.textContent = formatGfoPoints(criterion.points);
+      pointsCell.className += sign > 0 ? " positive" : sign < 0 ? " negative" : "";
+    } else {
+      pointsCell.textContent = "—";
+      pointsCell.title = "Not scored in this scenario";
+    }
+    const rationale = appendFusionText(row, "td", "fusion-gfo-rationale");
+    appendFusionText(rationale, "div", "", criterion.rationale || "");
+    if (criterion.number === 5) appendGfoFrameDetail(rationale, criterion);
+    if (criterion.number === 7) appendGfoReadThroughDetail(rationale, criterion, scored);
+    if (criterion.model_claim) appendGfoModelClaim(rationale, criterion.model_claim);
+    appendGfoEvidence(appendFusionText(row, "td", "fusion-gfo-evidence-cell"),
+      criterion.evidence_sources, criterion.evidence);
+    const sources = criterion.evidence_sources || [];
+    appendGfoCitations(appendFusionText(row, "td", "fusion-gfo-citations"),
+      [criterion.pmids || [], ...sources.map((source) => source.pmids || [])],
+      sources.flatMap((source) => source.civic_entries || []));
+  });
+  return details;
+}
+
+function renderFusionOncogenicity(oncogenicity) {
+  if (!oncogenicity || typeof oncogenicity !== "object") return null;
+  const section = document.createElement("section");
+  section.className = "fusion-gfo";
+  appendFusionText(section, "h5", "fusion-gfo-title", "VICC GFO oncogenicity (experimental)");
+  renderGfoStatus(section, oncogenicity);
+  const table = renderGfoCriteriaTable(oncogenicity);
+  if (table) section.appendChild(table);
+  const gaps = oncogenicity.evidence_gaps || [];
+  const warnings = oncogenicity.warnings || [];
+  if (warnings.length || gaps.length) {
+    const box = appendFusionText(section, "div", "fusion-gfo-warnings");
+    appendFusionText(box, "span", "field-label", "Warnings");
+    const list = appendFusionText(box, "ul", "");
+    warnings.forEach((warning) => appendFusionText(list, "li", "", warning));
+    if (gaps.length) appendFusionText(list, "li", "", `Evidence gaps: ${gaps.join("; ")}`);
+  }
+  return section;
 }
 
 function cssSafeId(value) {
@@ -4728,8 +5003,13 @@ function downloadBlob(blob, filename) {
   URL.revokeObjectURL(url);
 }
 
-async function exportCsv() {
-  if (!state.currentResult?.annotations?.length) return;
+async function exportCsv(target = exportTarget("csv")) {
+  if (target === "fusion-csv") {
+    const blob = new Blob([fusionEvidenceToCsv(state.currentResult.fusion_evidence)], { type: "text/csv;charset=utf-8" });
+    downloadBlob(blob, "fusion_evidence.csv");
+    return;
+  }
+  if (target !== "gene-csv") return;
   const blob = new Blob([annotationResultToCsv(state.currentResult)], {
     type: "text/csv;charset=utf-8",
   });
@@ -4755,6 +5035,12 @@ function exportPdf() {
 
 async function exportSelectedFormat() {
   const format = elements.exportFormat.value;
+  let target = null;
+  if (state.currentView !== "benchmark") {
+    // Same target and lock as the Export button (updateExportState).
+    target = exportTarget(format);
+    if (!target || exportTargetLocked(target)) return;
+  }
   if (format === "json") {
     exportJson();
     return;
@@ -4763,7 +5049,7 @@ async function exportSelectedFormat() {
     if (state.currentView === "benchmark") {
       throw new Error("CSV export is available for annotation results only.");
     }
-    await exportCsv();
+    await exportCsv(target);
     return;
   }
   if (format === "pdf") {
@@ -4875,6 +5161,96 @@ function annotationResultToCsv(result) {
   return [
     CSV_HEADERS.join(","),
     ...rows.map((row) => CSV_HEADERS.map((header) => csvCell(row[header])).join(",")),
+  ].join("\n");
+}
+
+// Fusion-evidence rows, exported from the Fusion evidence tab. The gfo_*
+// columns are empty when no GFO classification is present.
+const FUSION_EVIDENCE_CSV_HEADERS = [
+  "fusion",
+  "input",
+  "tumor_type",
+  "retrieval_status",
+  "partial",
+  "literature_scope",
+  "well_supported",
+  "pmids",
+  "requested_tumor_pmids",
+  "interpretation",
+  "gfo_status",
+  "gfo_class",
+  "gfo_total_points",
+  "gfo_rubric_version",
+  "gfo_criteria",
+  "gfo_warnings",
+];
+
+function fusionOncogenicityCsvFields(oncogenicity) {
+  if (!oncogenicity || typeof oncogenicity !== "object") {
+    return { gfo_status: "", gfo_class: "", gfo_total_points: "", gfo_rubric_version: "", gfo_criteria: "", gfo_warnings: "" };
+  }
+  const scored = oncogenicity.scenario === "scored";
+  const warnings = [...(oncogenicity.warnings || [])];
+  if (oncogenicity.scenario === "unscored" && oncogenicity.unscored_reason) {
+    warnings.unshift(`Not scored: ${oncogenicity.unscored_reason}`);
+  }
+  return {
+    gfo_status: oncogenicity.scenario || "",
+    gfo_class: scored ? oncogenicity.classification || "" : "",
+    gfo_total_points: scored ? gfoNumber(oncogenicity.total_points) ?? "" : "",
+    gfo_rubric_version: oncogenicity.rubric_version || "",
+    // Points only mean something when scored; other scenarios zero them.
+    gfo_criteria: scored
+      ? sortedGfoCriteria(oncogenicity)
+        .map((criterion) => `C${criterion.number}:${formatGfoPoints(criterion.points, { ascii: true })}`).join(";")
+      : "",
+    gfo_warnings: warnings.join("; "),
+  };
+}
+
+function fusionEvidenceToCsvRow(item) {
+  return {
+    fusion: item.fusion,
+    input: item.input,
+    tumor_type: item.tumor_type,
+    retrieval_status: item.retrieval_status,
+    partial: item.partial === undefined ? "" : formatBool(item.partial),
+    literature_scope: item.literature_scope,
+    well_supported: item.well_supported === undefined ? "" : formatBool(item.well_supported),
+    pmids: (item.pmids || []).join("; "),
+    requested_tumor_pmids: (item.requested_tumor_pmids || []).join("; "),
+    interpretation: item.interpretation,
+    ...fusionOncogenicityCsvFields(item.oncogenicity),
+  };
+}
+
+// OWASP CSV-injection guard for the fusion-evidence export, whose cells carry
+// model and evidence text: a spreadsheet would run a cell starting with
+// = + - @ (or a tab/CR that hides one) as a formula, so such text gets a
+// leading single quote. Numbers, and plain numeric strings such as a
+// negative total, stay as numbers.
+// Leading whitespace (spaces, tabs, CR/LF, Unicode spaces) is skipped when
+// looking for the formula character, since spreadsheets may trim it.
+const CSV_FORMULA_PREFIX = /^[=+\-@]/;
+const CSV_CONTROL_PREFIX = /^[\t\r]/;
+const CSV_PLAIN_NUMBER = /^[-+]?\d+(\.\d+)?$/;
+
+function csvNeedsFormulaGuard(text) {
+  if (CSV_PLAIN_NUMBER.test(text)) return false;
+  return CSV_CONTROL_PREFIX.test(text) || CSV_FORMULA_PREFIX.test(text.replace(/^\s+/, ""));
+}
+
+function safeCsvCell(value) {
+  if (typeof value === "number") return csvCell(value);
+  const text = Array.isArray(value) ? value.join("; ") : String(value ?? "");
+  return csvCell(csvNeedsFormulaGuard(text) ? `'${text}` : text);
+}
+
+function fusionEvidenceToCsv(fusionEvidence) {
+  const rows = (fusionEvidence || []).map(fusionEvidenceToCsvRow);
+  return [
+    FUSION_EVIDENCE_CSV_HEADERS.join(","),
+    ...rows.map((row) => FUSION_EVIDENCE_CSV_HEADERS.map((header) => safeCsvCell(row[header])).join(",")),
   ].join("\n");
 }
 
@@ -5130,7 +5506,7 @@ function bindEvents() {
       setMessage(error.message, "error");
     }
   });
-  elements.exportFormat.addEventListener("change", updateExportState);
+  elements.exportFormat.addEventListener("change", () => updateExportState());
 }
 
 initSidebarResize();
