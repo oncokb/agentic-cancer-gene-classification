@@ -127,6 +127,7 @@ from src.pipeline.curation import (
 from src.pipeline.enrichment import enrich_gene_annotations
 from src.pipeline.feedback_citations import build_citation_check_section
 from src.pipeline.fusion_context import annotate_fusion_position_contexts, parsed_input_from_fields
+from src.pipeline.fusion_oncogenicity_evidence import classify_fusion_oncogenicity, unscored as unscored_oncogenicity
 from src.pipeline.literature import (
     pubmed_error_message, retrieve_fusion_evidence, retrieve_fusion_partner_evidence,
 )
@@ -939,13 +940,31 @@ async def _overlay_annotation_job(job: AnnotationJobStatusResponse, run_store: A
     )
 
 
-def _fusion_evidence_inputs(fusions: List[FusionInput]) -> List[FusionInput]:
-    seen: set[tuple[str, Optional[str]]] = set()
+_BREAKPOINT_FIELDS = (
+    "five_exon", "three_exon", "five_genomic", "three_genomic", "five_transcript", "three_transcript",
+)
+
+
+def _breakpoint_identity(values: Dict[str, Any]) -> tuple[tuple[str, str], ...]:
+    """Sorted (field, value) pairs for the breakpoints/transcripts given; the
+    same shape as FusionOncogenicityClassification.scored_input."""
+    return tuple(sorted(
+        (name, str(values[name])) for name in _BREAKPOINT_FIELDS if values.get(name) not in (None, "")
+    ))
+
+
+def _fusion_evidence_inputs(fusions: List[FusionInput], breakpoint_aware: bool = False) -> List[FusionInput]:
+    """Deduplicate fusion inputs by pair and tumor type. With breakpoint_aware
+    (GFO scoring on), inputs that differ in breakpoints or transcripts stay
+    separate, since each gets its own classification."""
+    seen: set[tuple] = set()
     inputs: List[FusionInput] = []
     for item in fusions:
         if not is_fusion_input(item.fusion):
             continue
-        key = (item.fusion, " ".join((item.tumor_type or "").strip().lower().split()) or None)
+        key: tuple = (item.fusion, " ".join((item.tumor_type or "").strip().lower().split()) or None)
+        if breakpoint_aware:
+            key = (*key, _breakpoint_identity(item.model_dump()))
         if key in seen:
             continue
         seen.add(key)
@@ -954,12 +973,15 @@ def _fusion_evidence_inputs(fusions: List[FusionInput]) -> List[FusionInput]:
 
 
 async def _retrieve_fusion_evidence_input(
-    item: FusionInput, semaphore: asyncio.Semaphore, force_refresh: bool = False,
+    item: FusionInput, semaphore: asyncio.Semaphore, force_refresh: bool = False, strict: bool = False,
 ) -> FusionEvidenceResult:
+    """strict (GFO scoring on) validates PubMed responses so an error body is a
+    failed search rather than a cached empty result; lenient calls are unchanged."""
     async with semaphore:
         try:
             return await retrieve_fusion_evidence(
                 item.fusion, tumor_type=item.tumor_type, force_refresh=force_refresh,
+                **({"strict": True} if strict else {}),
             )
         except Exception as exc:
             logger.exception("Fusion evidence retrieval failed for %s", item.fusion)
@@ -969,6 +991,42 @@ async def _retrieve_fusion_evidence_input(
                 interpretation=pubmed_error_message(exc),
                 retrieval_status="failed",
             )
+
+
+async def _attach_fusion_oncogenicity(
+    item: FusionInput, result: FusionEvidenceResult, force_refresh: bool = False,
+) -> FusionEvidenceResult:
+    """Attach the experimental VICC GFO classification (flag-gated; a no-op when
+    settings.fusion_gfo_scoring_enabled is off). Never raises."""
+    if not settings.fusion_gfo_scoring_enabled:
+        return result
+    try:
+        parsed = parsed_input_from_fields(
+            result.fusion,
+            five_exon=item.five_exon,
+            three_exon=item.three_exon,
+            five_genomic=item.five_genomic,
+            three_genomic=item.three_genomic,
+            five_transcript=item.five_transcript,
+            three_transcript=item.three_transcript,
+        )
+    except ValueError as exc:
+        result.oncogenicity = unscored_oncogenicity(f"The fusion could not be parsed for scoring: {exc}")
+        return result
+    result.oncogenicity = await classify_fusion_oncogenicity(
+        parsed, item.tumor_type, result, force_refresh=force_refresh,
+    )
+    return result
+
+
+async def _retrieve_fusion_evidence_job_item(
+    item: FusionInput, semaphore: asyncio.Semaphore, force_refresh: bool = False,
+) -> FusionEvidenceResult:
+    if not settings.fusion_gfo_scoring_enabled:
+        return await _retrieve_fusion_evidence_input(item, semaphore, force_refresh=force_refresh)
+    result = await _retrieve_fusion_evidence_input(item, semaphore, force_refresh=force_refresh, strict=True)
+    async with semaphore:
+        return await _attach_fusion_oncogenicity(item, result, force_refresh=force_refresh)
 
 
 async def _include_inline_fusion_evidence(
@@ -1047,29 +1105,91 @@ def _fusion_evidence_succeeded(item: Dict[str, Any]) -> bool:
     return item.get("retrieval_status") != "failed" and not item.get("partial")
 
 
+def _fusion_evidence_identity(item: Dict[str, Any]) -> tuple:
+    """_fusion_evidence_key plus the breakpoints a GFO classification was
+    computed for (empty for literature-only items)."""
+    oncogenicity = item.get("oncogenicity")
+    scored = oncogenicity.get("scored_input") if isinstance(oncogenicity, dict) else None
+    return (*_fusion_evidence_key(item), _breakpoint_identity(scored or {}))
+
+
+def _literature_fields(item: Dict[str, Any]) -> Dict[str, Any]:
+    return {key: value for key, value in item.items() if key != "oncogenicity"}
+
+
+def _with_classification(literature: Dict[str, Any], oncogenicity: Any) -> Dict[str, Any]:
+    merged = dict(literature)
+    if oncogenicity is not None:
+        merged["oncogenicity"] = oncogenicity
+    return merged
+
+
 def _merge_fusion_evidence(
     existing: List[Dict[str, Any]], incoming: List[Dict[str, Any]]
 ) -> List[Dict[str, Any]]:
-    """Replace matching items in place, keep every other item, then append
-    incoming items the run didn't already have. A failed or partial lookup
-    never replaces an item that succeeded, so a re-run whose lookup fails
-    keeps the run's earlier evidence."""
-    replacements = {_fusion_evidence_key(item): item for item in incoming}
+    """Merge a job's items onto a run's stored items.
+
+    Exact-pair literature is shared at pair + tumor-type scope: for each scope
+    the job touched, the incoming successful literature wins, else the stored
+    successful literature, else the incoming (failed or partial) result, and
+    that literature is applied to EVERY item in the scope. A failed or partial
+    lookup therefore never replaces stored evidence that succeeded, whatever
+    order the items arrive in.
+
+    Classifications stay keyed to their own input (pair, tumor type and the
+    breakpoints in scored_input). An incoming classification replaces the
+    matching stored one; an incoming item without one (scoring off) keeps the
+    stored classifications. A stored item without a classification is adopted
+    by the first new classified input in its scope. Other stored items are
+    left untouched, and unmatched incoming items are appended."""
+    incoming_by_scope: Dict[tuple, List[Dict[str, Any]]] = {}
+    for item in incoming:
+        incoming_by_scope.setdefault(_fusion_evidence_key(item), []).append(item)
+    existing_scopes = {_fusion_evidence_key(item) for item in existing}
+    shared: Dict[tuple, Dict[str, Any]] = {}
+
+    def shared_literature(scope: tuple) -> Dict[str, Any]:
+        if scope not in shared:
+            candidates = incoming_by_scope[scope]
+            # The last incoming item wins, matching the identity map below.
+            chosen = next((item for item in reversed(candidates) if _fusion_evidence_succeeded(item)), None)
+            if chosen is None:
+                chosen = next(
+                    (item for item in existing
+                     if _fusion_evidence_key(item) == scope and _fusion_evidence_succeeded(item)),
+                    candidates[-1],
+                )
+            shared[scope] = _literature_fields(chosen)
+        return shared[scope]
+
+    replacements = {_fusion_evidence_identity(item): item for item in incoming}
     merged: List[Dict[str, Any]] = []
-    replaced: set[tuple[str, Optional[str]]] = set()
+    used: set[tuple] = set()
     for item in existing:
-        key = _fusion_evidence_key(item)
-        if key in replacements:
-            incoming_item = replacements[key]
-            keep_existing = _fusion_evidence_succeeded(item) and not _fusion_evidence_succeeded(incoming_item)
-            merged.append(item if keep_existing else incoming_item)
-            replaced.add(key)
-        else:
+        scope = _fusion_evidence_key(item)
+        if scope not in incoming_by_scope:
             merged.append(item)
+            continue
+        identity = _fusion_evidence_identity(item)
+        match = identity if identity in replacements else None
+        if match is None and item.get("oncogenicity") is None:
+            match = next(
+                (key for key, value in replacements.items()
+                 if key[:2] == scope and key not in used and value.get("oncogenicity") is not None),
+                None,
+            )
+        oncogenicity = item.get("oncogenicity")
+        if match is not None:
+            used.add(match)
+            oncogenicity = replacements[match].get("oncogenicity") or oncogenicity
+        merged.append(_with_classification(shared_literature(scope), oncogenicity))
     for key, item in replacements.items():
-        if key not in replaced:
-            merged.append(item)
-            replaced.add(key)
+        if key in used:
+            continue
+        if item.get("oncogenicity") is None and key[:2] in existing_scopes:
+            continue  # a literature-only refresh, already applied to the stored items
+        merged.append(_with_classification(shared_literature(key[:2]), item.get("oncogenicity")))
+        used.add(key)
     return merged
 
 
@@ -2643,7 +2763,7 @@ async def create_fusion_evidence_job(
                 status_code=403,
                 detail="Only this run's owner or an administrator may update it.",
             )
-    fusion_inputs = _fusion_evidence_inputs(request.fusions)
+    fusion_inputs = _fusion_evidence_inputs(request.fusions, breakpoint_aware=settings.fusion_gfo_scoring_enabled)
     job_id = str(uuid.uuid4())
     job = FusionEvidenceJobStatusResponse(
         job_id=job_id,
@@ -2661,7 +2781,7 @@ async def create_fusion_evidence_job(
         try:
             semaphore = asyncio.Semaphore(max(1, settings.fusion_evidence_concurrency))
             tasks = [
-                asyncio.create_task(_retrieve_fusion_evidence_input(
+                asyncio.create_task(_retrieve_fusion_evidence_job_item(
                     item, semaphore, force_refresh=request.force_refresh,
                 ))
                 for item in fusion_inputs

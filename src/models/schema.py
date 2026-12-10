@@ -4,7 +4,17 @@ import re
 from datetime import date, datetime
 from typing import Any, Dict, List, Literal, Optional, Set
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, constr, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    SerializerFunctionWrapHandler,
+    constr,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 LocalBackend = Literal["claude-code", "codex", "antigravity"]
 AnnotationMode = Literal["full", "core"]
@@ -208,6 +218,27 @@ class FusionEvidenceResult(BaseModel):
     curation_version: Optional[int] = None
     curated_fields: List[str] = Field(default_factory=list)
     quality_flags: List["QualityFlag"] = Field(default_factory=list)
+    # Strict (GFO scoring) lookups only: PubMed responses accepted as incomplete
+    # after retries. Private, so API payloads are unchanged.
+    _pubmed_warnings: List[str] = PrivateAttr(default_factory=list)
+    oncogenicity: Optional["FusionOncogenicityClassification"] = Field(
+        default=None,
+        description=(
+            "Experimental VICC GFO oncogenicity classification, present only when "
+            "FUSION_GFO_SCORING_ENABLED is on. Omitted from the payload otherwise."
+        ),
+    )
+
+    # Keeps flag-off payloads byte-identical to the pre-GFO shape on every
+    # supported Pydantic (Field(exclude_if=...) needs 2.12+). Deliberately
+    # unannotated: a return annotation would replace the named model with a
+    # generic object in the serialization (OpenAPI) schema.
+    @model_serializer(mode="wrap")
+    def _omit_absent_oncogenicity(self, handler: SerializerFunctionWrapHandler):
+        data = handler(self)
+        if isinstance(data, dict) and "oncogenicity" in data and data["oncogenicity"] is None:
+            del data["oncogenicity"]
+        return data
 
 
 class FusionPartnerEvidenceRequest(BaseModel):
@@ -249,6 +280,8 @@ class FusionPartnerEvidenceResult(BaseModel):
     pmids: List[str] = Field(default_factory=list)
     interpretation: str = ""
     evidence_cards: List[EvidenceCard] = Field(default_factory=list)
+    # Strict (GFO scoring) lookups only; see FusionEvidenceResult._pubmed_warnings.
+    _pubmed_warnings: List[str] = PrivateAttr(default_factory=list)
     # Curator override metadata (subject `fusion_partner`, see
     # src/pipeline/curation.py). Defaults mean "pipeline output only";
     # quality_flags only ever carries curation flags.
@@ -920,6 +953,33 @@ FusionOncogenicityScenario = Literal["scored", "qualitative", "unscored"]
 FusionOncogenicityClass = Literal["Oncogenic", "Likely oncogenic", "VUS", "Likely benign", "Benign"]
 
 
+FusionOncogenicitySourceType = Literal["peer-reviewed publication", "case report", "database", "preprint"]
+
+
+class FusionOncogenicityEvidence(BaseModel):
+    """One evidence statement behind a criterion, tagged with its source type so
+    the UI can weight database-only evidence (VICC GFO slide 34 caveats)."""
+
+    text: str
+    source_type: FusionOncogenicitySourceType
+    pmids: list[str] = Field(default_factory=list)
+    civic_entries: list[str] = Field(
+        default_factory=list,
+        description="IDs (civic:<id>) of the supplied CIViC entries for this fusion's partners that the statement cites.",
+    )
+
+
+class FusionOncogenicityModelClaim(BaseModel):
+    """The model's original answer for a criterion that code did not score
+    (e.g. a precedent criterion after an evidence lookup failed), for display."""
+
+    outcome: str
+    rationale: str
+    evidence: list[str] = Field(default_factory=list)
+    evidence_sources: list[FusionOncogenicityEvidence] = Field(default_factory=list)
+    pmids: list[str] = Field(default_factory=list)
+
+
 class FusionOncogenicityCriterion(BaseModel):
     number: int = Field(ge=1, le=8)
     code: str
@@ -930,8 +990,13 @@ class FusionOncogenicityCriterion(BaseModel):
     method: Literal["deterministic", "evidence", "llm"]
     rationale: str
     evidence: list[str] = Field(default_factory=list)
+    evidence_sources: list[FusionOncogenicityEvidence] = Field(default_factory=list)
     pmids: list[str] = Field(default_factory=list)
     inputs: dict[str, Any] = Field(default_factory=dict)
+    model_claim: FusionOncogenicityModelClaim | None = Field(
+        default=None,
+        description="The model's original answer when code did not score this criterion (not counted).",
+    )
 
     @model_validator(mode="after")
     def validate_outcome(self) -> FusionOncogenicityCriterion:
@@ -952,3 +1017,11 @@ class FusionOncogenicityClassification(BaseModel):
     evidence_gaps: list[str] = Field(default_factory=list)
     rubric_version: str
     warnings: list[str] = Field(default_factory=list)
+    scored_input: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "The breakpoints and transcripts this classification was computed for "
+            "(only the ones given). Part of the fusion-evidence item's identity, so "
+            "inputs that differ only in breakpoints keep separate classifications."
+        ),
+    )

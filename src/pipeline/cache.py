@@ -71,8 +71,12 @@ async def cached_call(
     compute: Callable[[], Awaitable[Any]],
     ttl_seconds: Optional[int] = None,
     force_refresh: bool = False,
+    ttl_for: Optional[Callable[[Any], Optional[int]]] = None,
 ) -> Any:
-    """Cache compute() under `key`; force_refresh skips reads and replaces the value."""
+    """Cache compute() under `key`; force_refresh skips reads and replaces the value.
+
+    ttl_for, when given, picks a TTL from the computed result (None falls back
+    to ttl_seconds), e.g. a shorter TTL for a result accepted as incomplete."""
     client = _get_client()
     # Key prefix (e.g. "hgnc", "oncokb", "pubmed") as a low-cardinality tag —
     # never the full key, which embeds gene symbols/query text.
@@ -90,9 +94,10 @@ async def cached_call(
             increment("redis_cache.lookups", tags=cache_tags + ["result:error"])
 
     result = await compute()
+    ttl = (ttl_for(result) if ttl_for is not None else None) or ttl_seconds or settings.redis_cache_ttl_seconds
 
     try:
-        await client.set(key, json.dumps(result), ex=ttl_seconds or settings.redis_cache_ttl_seconds)
+        await client.set(key, json.dumps(result), ex=ttl)
     except Exception as exc:
         logger.warning("Redis cache write failed for %r: %s", key, exc)
 

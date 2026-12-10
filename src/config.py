@@ -4,6 +4,19 @@ from urllib.parse import urlsplit
 from pydantic import Field, PrivateAttr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# Version of the GFO evidence-evaluation prompt and tool schema
+# (src/pipeline/fusion_oncogenicity_evidence.py). Together with
+# fusion_oncogenicity.RUBRIC_VERSION it forms the classification cache key, so
+# bump it whenever the prompt or tool schema changes.
+FUSION_GFO_PROMPT_VERSION = "gfo-evidence-v7"
+
+# Version token in the cache keys of all four STRICT (GFO-path) PubMed layers:
+# strict ESearch, strict EFetch, strict exact-pair evidence and strict partner
+# precedent (src/pipeline/literature.py). Bump it whenever the strict
+# validation/acceptance rules change, so payloads cached under older rules are
+# never served. Lenient keys do not include it.
+FUSION_GFO_STRICT_CACHE_VERSION = "gfo-strict-v5"
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
@@ -223,6 +236,20 @@ class Settings(BaseSettings):
     fusion_context_cache_ttl_seconds: int = 604800
     fusion_gfo_readthrough_cutoff_bp: int = Field(default=200_000, ge=0)
     fusion_gfo_readthrough_half_life_bp: int = Field(default=200_000, gt=0)
+    # Experimental VICC GFO oncogenicity scoring, computed per fusion inside the
+    # background fusion-evidence job. Needs the fusion-annotation API above;
+    # when that is disabled each fusion gets an unscored result with a reason.
+    fusion_gfo_scoring_enabled: bool = False
+    fusion_gfo_cache_ttl_seconds: int = 604800
+    fusion_gfo_max_tokens: int = Field(default=4096, gt=0)
+    # Strict PubMed lookups on the GFO scoring path: an incomplete response (a
+    # search page short of its reported count, or a fetch missing requested
+    # PMIDs) is retried this many times with exponential backoff, then accepted
+    # as EMPTY ("no result") and cached for fusion_gfo_incomplete_ttl_seconds, with a
+    # warning on the classification. Hard failures are never cached.
+    fusion_gfo_incomplete_retries: int = Field(default=2, ge=0)
+    fusion_gfo_incomplete_backoff_seconds: float = Field(default=0.5, ge=0)
+    fusion_gfo_incomplete_ttl_seconds: int = Field(default=86400, gt=0)
 
     # Optional: OpenEvidence clinical-guideline / trial evidence lookup.
     # Off by default. When enabled, the UI renders an independent, on-demand
