@@ -914,3 +914,41 @@ class FeedbackResponse(BaseModel):
     issue_title: Optional[str] = None
     issue_body: Optional[str] = None
     issue_url: Optional[str] = None
+
+
+FusionOncogenicityScenario = Literal["scored", "qualitative", "unscored"]
+FusionOncogenicityClass = Literal["Oncogenic", "Likely oncogenic", "VUS", "Likely benign", "Benign"]
+
+
+class FusionOncogenicityCriterion(BaseModel):
+    number: int = Field(ge=1, le=8)
+    code: str
+    label: str
+    outcome: str
+    points: float
+    strict_points: float | None = None
+    method: Literal["deterministic", "evidence", "llm"]
+    rationale: str
+    evidence: list[str] = Field(default_factory=list)
+    pmids: list[str] = Field(default_factory=list)
+    inputs: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_outcome(self) -> FusionOncogenicityCriterion:
+        from src.pipeline.fusion_oncogenicity import RUBRIC_POINTS
+
+        if self.outcome not in RUBRIC_POINTS[self.number]:
+            raise ValueError(f"Invalid outcome {self.outcome!r} for criterion {self.number}")
+        return self
+
+
+class FusionOncogenicityClassification(BaseModel):
+    scenario: FusionOncogenicityScenario
+    total_points: float | None = None
+    classification: FusionOncogenicityClass | None = None
+    criteria: list[FusionOncogenicityCriterion] = Field(default_factory=list)
+    qualitative_assessment: str | None = None
+    unscored_reason: str | None = None
+    evidence_gaps: list[str] = Field(default_factory=list)
+    rubric_version: str
+    warnings: list[str] = Field(default_factory=list)
