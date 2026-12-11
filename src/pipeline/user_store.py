@@ -75,6 +75,10 @@ _DEADLOCK_ATTEMPTS = 3
 # grant and returns it, keeping the add idempotent.
 _GRANT_ADD_ATTEMPTS = 8
 _GRANT_ADD_RETRY_MAX_SECONDS = 0.05
+# Server-side limit on the active-grants read (MySQL >= 5.7.8 optimizer hint),
+# so a stuck read ends on its own: auth never cancels it client-side (see
+# auth.refresh_external_grants), it only stops waiting for it.
+GRANT_READ_MAX_EXECUTION_MS = 10_000
 
 _CREATE_USERS_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS users (
@@ -227,8 +231,8 @@ class ExternalGrantNotFound(LookupError):
 
 
 class ExternalGrantChanged(Exception):
-    """The email's unrevoked grant is not the one the caller meant to revoke
-    (it was revoked and replaced since the caller read it)."""
+    """The grant the caller meant to revoke is not the email's current
+    unrevoked grant (it was revoked, and maybe replaced, since it was read)."""
 
 
 # ---------------------------------------------------------------------------
@@ -1391,19 +1395,20 @@ class UserStoreMixin:
     async def revoke_external_grant(
         self, email: str, *, revoked_by: str, grant_id: Optional[int] = None,
     ) -> ExternalAccessGrant:
-        """Revoke the email's unrevoked grant (active or expired); raises
-        ExternalGrantNotFound when there is none, and ExternalGrantChanged when
-        `grant_id` is given and isn't that grant's id. The row is kept."""
+        """Revoke the email's unrevoked grant (active or expired). With
+        `grant_id`, raises ExternalGrantChanged unless that is the email's
+        current unrevoked grant; without it, ExternalGrantNotFound when there
+        is none. The row is kept."""
         clean = normalize_email(email)
         actor = normalize_actor(revoked_by)
         now = _to_db(utc_now())
         async with _store_errors("revoke_external_grant"):
             async with self._user_transaction() as cursor:
                 existing = await self._fetch_unrevoked_grant(cursor, clean)
+                if grant_id is not None and (existing is None or existing.id != grant_id):
+                    raise ExternalGrantChanged(clean)
                 if existing is None:
                     raise ExternalGrantNotFound(clean)
-                if grant_id is not None and existing.id != grant_id:
-                    raise ExternalGrantChanged(clean)
                 await cursor.execute(
                     "UPDATE external_access_grants SET revoked_at = %s, revoked_by = %s WHERE id = %s",
                     (now, actor, existing.id),
@@ -1443,7 +1448,8 @@ class UserStoreMixin:
             async with self._pool.acquire() as conn:
                 async with conn.cursor() as cur:
                     await cur.execute(
-                        f"SELECT {_GRANT_COLUMNS} FROM external_access_grants "
+                        f"SELECT /*+ MAX_EXECUTION_TIME({int(GRANT_READ_MAX_EXECUTION_MS)}) */ "
+                        f"{_GRANT_COLUMNS} FROM external_access_grants "
                         "WHERE unrevoked_email IS NOT NULL AND (expires_at IS NULL OR expires_at > %s) "
                         "ORDER BY id",
                         (now,),

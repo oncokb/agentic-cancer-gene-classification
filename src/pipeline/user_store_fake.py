@@ -506,10 +506,10 @@ class FakeUserStore:
         self._check_available("revoke_external_grant")
         async with self._lock:
             index = self._unrevoked_grant_index(clean)
+            if grant_id is not None and (index is None or self._grants[index].id != grant_id):
+                raise ExternalGrantChanged(clean)
             if index is None:
                 raise ExternalGrantNotFound(clean)
-            if grant_id is not None and self._grants[index].id != grant_id:
-                raise ExternalGrantChanged(clean)
             revoked = replace(self._grants[index], revoked_at=_db_time(), revoked_by=actor)
             self._grants[index] = revoked
             return revoked

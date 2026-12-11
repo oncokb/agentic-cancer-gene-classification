@@ -139,7 +139,8 @@ def test_add_list_and_revoke_record_the_acting_admins(store):
     assert revoked.status_code == 200
     assert revoked.json()["grant"]["status"] == "revoked"
     assert revoked.json()["grant"]["revoked_by"] == ADMIN
-    assert admin.post(revoke_url(GUEST), json=grant_id).status_code == 404
+    # A stale id is a 409 even when nothing replaced the grant.
+    assert admin.post(revoke_url(GUEST), json=grant_id).status_code == 409
     assert admin.post(revoke_url(GUEST), json={}).status_code == 422  # grant_id is required
 
     expires_on = datetime.now(timezone.utc).date() + timedelta(days=30)
@@ -196,6 +197,9 @@ def test_expired_grant_can_be_regranted_and_keeps_history(store):
         ({"email": "guest@example-.com", "reason": "x"}, 422, "valid email"),
         ({"email": "guest@example", "reason": "x"}, 422, "valid email"),
         ({"email": "x" * 65 + "@example.com", "reason": "x"}, 422, "valid email"),
+        # Kelvin sign U+212A lowercases to ASCII "k": refused, not normalized.
+        ({"email": "\u212aate@example.com", "reason": "x"}, 422, "valid email"),
+        ({"email": "kate@example.\u212az", "reason": "x"}, 422, "valid email"),
         ({"email": GUEST, "reason": "x", "expires_on": "9999-12-31"}, 422, "within"),
         ({"email": GUEST, "reason": "x", "expires_on": (date.today() + timedelta(days=5 * 365 + 2)).isoformat()},
          422, "within"),
@@ -310,6 +314,12 @@ def test_keycloak_and_saml_refused_for_granted_address(store, monkeypatch):
     grant(store)
     monkeypatch.setattr(settings, "keycloak_client_id", "test-client")
     monkeypatch.setattr(settings, "keycloak_allowed_roles", "")
+    # Cold cache: SSO never reads grants, so the address is simply not authorized.
+    cold = oauth_login("keycloak", GUEST)
+    assert cold.status_code == 403
+    assert settings.auth_cookie_name not in cold.cookies
+    # Warm cache (e.g. after a Google sign-in): the refusal says why.
+    asyncio.run(refresh_external_grants())
     keycloak = oauth_login("keycloak", GUEST)
     assert keycloak.status_code == 403
     assert "only sign in with Google" in keycloak.text
@@ -458,6 +468,7 @@ def test_dev_session_of_granted_address_needs_dev_login_or_dev_mode(store, monke
     monkeypatch.setattr(settings, "agcg_dev_mode", dev_mode)
     allowed = dev_login_enabled or dev_mode
     assert guest.get(PROTECTED).status_code == (404 if allowed else 401)
+    asyncio.run(refresh_external_grants())
     assert is_email_allowed(GUEST, provider="dev")[0] == allowed
     assert is_email_allowed(GUEST, provider="google")[0]
 
@@ -603,7 +614,131 @@ def test_refresh_is_skipped_when_grants_cannot_decide(store, monkeypatch):
 
     store.list_active_external_grants = read
     for email in (VIEWER, ENV_GUEST, "not-an-email", ""):
-        asyncio.run(auth_module.refresh_external_grants_for(email))
+        asyncio.run(auth_module.refresh_external_grants_for(email, "google"))
+    for provider in ("saml", "keycloak", None, "dev"):  # dev login is off here
+        asyncio.run(auth_module.refresh_external_grants_for(GUEST, provider))
     assert calls == []
-    asyncio.run(auth_module.refresh_external_grants_for(GUEST))
+    asyncio.run(auth_module.refresh_external_grants_for(GUEST, "google"))
     assert calls == [1]
+
+
+def test_sso_sign_in_outside_the_domains_never_waits_for_grants(store, monkeypatch):
+    """Cold cache and a slow store: an outside-domain SAML or Keycloak identity
+    is refused at once (grants can't admit it), with no grants read."""
+    monkeypatch.setattr(settings, "external_grants_refresh_timeout_seconds", 5.0)
+    grant(store)
+    calls = _slow_failing_read(store, delay=4.0)
+    monkeypatch.setattr(settings, "keycloak_client_id", "test-client")
+    monkeypatch.setattr(settings, "keycloak_allowed_roles", "")
+    monkeypatch.setattr(settings, "saml_enabled", True)
+    monkeypatch.setattr(settings, "saml_allowed_groups", "")
+    started = time.monotonic()
+    keycloak = oauth_login("keycloak", GUEST)
+    assertion = make_mock_saml_response(email=GUEST, name="Guest", groups=[])
+    saml = TestClient(app).post("/auth/saml/acs", data={"SAMLResponse": assertion})
+    assert time.monotonic() - started < 2.0
+    assert keycloak.status_code == 403 and saml.status_code == 403
+    assert calls == []
+
+
+class _OneSlotPool:
+    """A one-connection pool for the fake store: waiters queue on it like
+    on aiomysql's pool."""
+
+    def __init__(self):
+        self._lock = asyncio.Lock()
+        self.cancelled_reads = 0
+
+    def acquire(self):
+        return self._lock
+
+
+@pytest.mark.parametrize("backend", ["fake", "mysql"])
+def test_waiter_timeout_never_cancels_the_read_or_strands_the_pool(backend, store, monkeypatch):
+    """The grants read holds the only pooled connection past the waiters'
+    deadline. Waiters return fail-closed within the deadline; the read is not
+    cancelled; a queued unrelated acquisition proceeds once the read ends;
+    and the pool still has its connection."""
+    monkeypatch.setattr(settings, "external_grants_refresh_timeout_seconds", 0.3)
+    read_seconds = 1.0
+
+    async def scenario():
+        if backend == "mysql":
+            run_store = await _one_slot_mysql_store(monkeypatch)
+            pool = run_store._pool
+            monkeypatch.setattr(auth_module, "_mysql_user_store", run_store)
+            await run_store.add_external_grant(GUEST, granted_by=ADMIN, reason="pool test")
+            real_read = run_store.list_active_external_grants
+        else:
+            run_store, pool = store, _OneSlotPool()
+            await store.add_external_grant(GUEST, granted_by=ADMIN, reason="pool test")
+            real_read = store.list_active_external_grants
+        outcome = {"cancelled": False, "finished": False}
+
+        async def slow_read(at=None):
+            try:
+                async with pool.acquire() as conn:
+                    if backend == "mysql":
+                        async with conn.cursor() as cur:
+                            await cur.execute("SELECT SLEEP(%s)", (read_seconds,))
+                            await cur.fetchall()
+                    else:
+                        await asyncio.sleep(read_seconds)
+            except asyncio.CancelledError:
+                outcome["cancelled"] = True
+                raise
+            outcome["finished"] = True
+            return await real_read(at)
+
+        run_store.list_active_external_grants = slow_read
+        try:
+            waiter = asyncio.create_task(auth_module.refresh_external_grants_for(GUEST, "google"))
+            await asyncio.sleep(0.05)  # the read now holds the only connection
+
+            async def unrelated():
+                async with pool.acquire() as conn:
+                    if backend == "mysql":
+                        async with conn.cursor() as cur:
+                            await cur.execute("SELECT 1")
+                            return (await cur.fetchone())[0]
+                    return 1
+
+            queued = asyncio.create_task(unrelated())
+            started = time.monotonic()
+            await waiter
+            waited = time.monotonic() - started
+            assert waited < 0.3 + 0.2
+            assert not is_email_allowed(GUEST, provider="google")[0]  # fail closed meanwhile
+            assert await asyncio.wait_for(queued, timeout=read_seconds + 3) == 1
+            await asyncio.wait_for(asyncio.shield(auth_module._external_grants_task), timeout=3)
+            assert outcome == {"cancelled": False, "finished": True}
+            # The finished read still installs the grants (same generation).
+            assert is_email_allowed(GUEST, provider="google")[0]
+            if backend == "mysql":
+                assert pool.size == 1 and pool.freesize == 1
+        finally:
+            if backend == "mysql":
+                async with pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        await cur.execute("DELETE FROM external_access_grants WHERE email = %s", (GUEST,))
+                await run_store.close()
+
+    asyncio.run(scenario())
+
+
+async def _one_slot_mysql_store(monkeypatch):
+    from src.pipeline.run_store import RunStore
+    from tests.test_user_store_contract import _mysql_unavailable
+
+    monkeypatch.setattr(settings, "mysql_pool_minsize", 1)
+    monkeypatch.setattr(settings, "mysql_pool_maxsize", 1)
+    try:
+        run_store = await RunStore.create()
+    except Exception as exc:
+        if not _mysql_unavailable(exc):
+            raise
+        pytest.skip(f"MySQL not reachable: {exc}")
+    async with run_store._pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("DELETE FROM external_access_grants WHERE email = %s", (GUEST,))
+    return run_store

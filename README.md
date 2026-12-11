@@ -100,11 +100,14 @@ the environment variable remains supported as a bootstrap/fallback (it can't be
 edited from the UI). A revocation or expiry also ends the address's existing
 sessions and API keys: immediately in the server process that made the change,
 and within 30 seconds in any other (each process caches the active grants for
-up to 30 seconds). Only sign-ins and requests whose access depends on a grant
-read them; the read has a deadline (`EXTERNAL_GRANTS_REFRESH_TIMEOUT_SECONDS`,
-default 2) and is retried 5 seconds after a failure. If the user store can't be
-read in time, grants are not honored (fail closed, with a warning logged) while
-`ADDITIONAL_ALLOWED_EMAILS` and normal domain users are unaffected.
+up to 30 seconds). Only Google, dev and API-key requests whose access depends on
+a grant read them (never domain users or SAML/Keycloak sign-ins). One read runs
+at a time in the background; requests wait for it at most
+`EXTERNAL_GRANTS_REFRESH_TIMEOUT_SECONDS` (default 2), the query itself is
+limited to 10 seconds on the MySQL server, and no new read starts until 5
+seconds after a failure or timeout. Until a read succeeds, grants are not
+honored (fail closed, with a warning logged) while `ADDITIONAL_ALLOWED_EMAILS`
+and normal domain users are unaffected.
 
 ## Third-Party API Keys (used by ACGC)
 

@@ -77,7 +77,8 @@ PAST_EXPIRY_DETAIL = "The expiry date must be today or later."
 GRANT_MAX_DAYS = 5 * 365
 FAR_EXPIRY_DETAIL = f"The expiry date must be within {GRANT_MAX_DAYS} days (about 5 years)."
 GRANT_CHANGED_DETAIL = (
-    "This grant was already revoked and replaced by a newer one. Reload the list and try again."
+    "This grant is no longer the address's current grant (it was revoked, and may have been "
+    "replaced). Reload the list and try again."
 )
 SESSION_REQUIRED_DETAIL = (
     "External access is managed from a browser session on /admin/users; API keys can't use it."
@@ -432,10 +433,13 @@ def _grant_info(grant: ExternalAccessGrant) -> ExternalGrantInfo:
 
 
 def _grant_email(email: str) -> str:
-    clean = email.strip().lower()
-    if len(clean) > 255 or not _GRANT_EMAIL_RE.match(clean):
+    # Validate before lowercasing: str.lower() maps some non-ASCII characters
+    # to ASCII (the Kelvin sign U+212A becomes "k"), which must be refused,
+    # not normalized into a different address.
+    clean = email.strip()
+    if len(clean) > 255 or not clean.isascii() or not _GRANT_EMAIL_RE.match(clean):
         raise HTTPException(status_code=422, detail=INVALID_GRANT_EMAIL_DETAIL)
-    return clean
+    return clean.lower()
 
 
 @router.get("/external-access", response_model=ExternalGrantPage)
@@ -505,8 +509,8 @@ async def revoke_external_grant(
     payload: ExternalGrantRevokeRequest,
     current_user: AuthenticatedUser = Depends(require_admin_session_write),
 ) -> ExternalGrantResponse:
-    """Revoke an address's grant `grant_id` (409 if that's no longer its
-    current grant). The row is kept (revoked_at/revoked_by).
+    """Revoke an address's grant `grant_id`: 409 unless that is the
+    address's current unrevoked grant (it was revoked or replaced meanwhile). The row is kept (revoked_at/revoked_by).
     Sessions and API keys of the address stop working on their next request
     in this process, and within EXTERNAL_GRANTS_TTL_SECONDS in any other."""
     if not mysql_user_store_enabled():
