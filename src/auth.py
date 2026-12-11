@@ -656,10 +656,112 @@ def get_auth_secret_key() -> str:
     return _ephemeral_secret
 
 
+# ---------------------------------------------------------------------------
+# External access grants (admin-managed ADDITIONAL_ALLOWED_EMAILS)
+# ---------------------------------------------------------------------------
+
+# How long a process trusts its copy of the active grants. Admin changes
+# invalidate the copy in the process that made them at once; other processes
+# see a revocation within this many seconds. A copy older than this is never
+# honored (is_email_allowed fails closed), so a call site that skipped the
+# refresh denies granted users rather than honoring stale grants.
+EXTERNAL_GRANTS_TTL_SECONDS = 30.0
+# After a failed read, wait this long before trying the store again.
+EXTERNAL_GRANTS_RETRY_SECONDS = 5.0
+
+# email -> expires_at (None: no expiry), as of _external_grants_loaded_at.
+_external_grants: Dict[str, Optional[datetime]] = {}
+_external_grants_loaded_at: Optional[float] = None
+_external_grants_next_attempt: float = 0.0
+# Bumped by invalidate_external_grants so a refresh that started before an
+# admin change can't install what it read.
+_external_grants_generation = 0
+_external_grants_lock = asyncio.Lock()
+
+
+def invalidate_external_grants() -> None:
+    """Drop this process's copy of the active grants (after an admin change)."""
+    global _external_grants, _external_grants_loaded_at, _external_grants_next_attempt
+    global _external_grants_generation
+    _external_grants_generation += 1
+    _external_grants = {}
+    _external_grants_loaded_at = None
+    _external_grants_next_attempt = 0.0
+
+
+def _external_grants_fresh(now: float) -> bool:
+    return _external_grants_loaded_at is not None and now - _external_grants_loaded_at < EXTERNAL_GRANTS_TTL_SECONDS
+
+
+async def refresh_external_grants() -> None:
+    """Reload the active DB grants when this process's copy is older than
+    EXTERNAL_GRANTS_TTL_SECONDS. Call before is_email_allowed on every auth
+    path. Never raises: an unreadable store leaves no DB grants honored
+    (fails closed; ADDITIONAL_ALLOWED_EMAILS still applies) and logs a warning."""
+    global _external_grants, _external_grants_loaded_at, _external_grants_next_attempt
+    if not mysql_user_store_enabled():
+        if _external_grants_loaded_at is not None:
+            invalidate_external_grants()
+        return
+    if _external_grants_fresh(time.monotonic()):
+        return
+    async with _external_grants_lock:
+        now = time.monotonic()
+        if _external_grants_fresh(now) or now < _external_grants_next_attempt:
+            return
+        generation = _external_grants_generation
+        try:
+            grants = await _mysql_store().list_active_external_grants()
+        except Exception as exc:
+            logger.warning(
+                "External access grants unavailable; only ADDITIONAL_ALLOWED_EMAILS is honored: %s",
+                describe_store_error(exc),
+            )
+            if generation == _external_grants_generation:
+                _external_grants = {}
+                _external_grants_loaded_at = None
+                _external_grants_next_attempt = now + EXTERNAL_GRANTS_RETRY_SECONDS
+            return
+        if generation != _external_grants_generation:
+            return  # an admin change landed while reading; the next call reloads
+        _external_grants = {g.email: g.expires_at for g in grants}
+        _external_grants_loaded_at = now
+        _external_grants_next_attempt = 0.0
+
+
+def has_external_grant(clean_email: str) -> bool:
+    """Whether this process's fresh copy holds an active grant for the
+    (stripped, lowercased) email. A stale or missing copy grants nothing."""
+    if not mysql_user_store_enabled() or not _external_grants_fresh(time.monotonic()):
+        return False
+    if clean_email not in _external_grants:
+        return False
+    expires_at = _external_grants[clean_email]
+    return expires_at is None or expires_at > datetime.now(timezone.utc)
+
+
+def is_normally_allowed(email: str) -> bool:
+    """Admitted by ALLOWED_EMAIL_DOMAINS / ALLOWED_EMAILS alone, with any provider."""
+    clean_email = email.strip().lower()
+    if "@" not in clean_email:
+        return False
+    domain = clean_email.split("@")[-1]
+    allowed_domains = settings.allowed_domains_list
+    allowed_emails = settings.allowed_emails_list
+    return (not allowed_domains or domain in allowed_domains) and (
+        not allowed_emails or clean_email in allowed_emails
+    )
+
+
 def is_email_allowed(email: str, provider: Optional[str] = None) -> Tuple[bool, str]:
     """
     Validates whether an email is permitted access based on domain whitelist
     (@mskcc.org and @openevidence.com) and optional explicit user allowlist.
+
+    Addresses outside those lists may still sign in with Google (or dev
+    login) when listed in ADDITIONAL_ALLOWED_EMAILS or holding an active
+    admin-managed grant; DB grants are read from the copy loaded by
+    refresh_external_grants, which async callers await first.
     """
     clean_email = email.strip().lower()
     if "@" not in clean_email:
@@ -669,12 +771,9 @@ def is_email_allowed(email: str, provider: Optional[str] = None) -> Tuple[bool, 
     allowed_domains = settings.allowed_domains_list
 
     allowed_emails = settings.allowed_emails_list
-    normally_allowed = (not allowed_domains or domain in allowed_domains) and (
-        not allowed_emails or clean_email in allowed_emails
-    )
-    if normally_allowed:
+    if is_normally_allowed(clean_email):
         return True, "Authorized"
-    if clean_email in settings.additional_allowed_emails_list:
+    if clean_email in settings.additional_allowed_emails_list or has_external_grant(clean_email):
         if provider in OVERRIDE_ALLOWED_PROVIDERS and (
             provider != "dev" or settings.dev_login_enabled or settings.agcg_dev_mode
         ):
@@ -1119,6 +1218,7 @@ def get_current_user(request: Request) -> Optional[AuthenticatedUser]:
 
 
 async def _verify_session(token: str) -> Tuple[Optional[AuthenticatedUser], Optional[str]]:
+    await refresh_external_grants()
     claims = decode_session_token(token)
     if claims is None:
         return None, "invalid"
@@ -1198,6 +1298,7 @@ async def _verify_api_key(request: Request, plaintext: str) -> Tuple[Optional[Au
     # Re-check the owner against the live allowlist so offboarded users and
     # domains lose access even though their key was never revoked.
     owner_email = record.owner_email.strip().lower()
+    await refresh_external_grants()
     # Keys are created only through an authenticated session; existing records
     # do not retain the provider that created them.
     allowed, reason = is_email_allowed(owner_email, provider="api_key")

@@ -180,6 +180,16 @@ def _auth_profiles_in_memory(monkeypatch):
     yield originals
 
 
+@pytest.fixture(autouse=True)
+def _reset_external_grants():
+    """Each test starts and ends with no cached external access grants."""
+    from src import auth
+
+    auth.invalidate_external_grants()
+    yield
+    auth.invalidate_external_grants()
+
+
 @pytest.fixture(params=["redis", "mysql"])
 def user_store_backend(request, monkeypatch, _auth_profiles_in_memory):
     """Run a test once per USER_STORE_BACKEND.

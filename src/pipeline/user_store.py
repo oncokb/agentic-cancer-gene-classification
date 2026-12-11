@@ -13,6 +13,12 @@ most one pending request, enforced by the database.
 
 `role_changes` is insert-only: this module never updates or deletes it.
 
+`external_access_grants` holds admin-managed access for individual addresses
+outside the allowlists. Rows are never deleted: a revocation sets revoked_at
+and revoked_by, so the table is its own audit trail. The `unrevoked_email`
+generated column carries a unique index, so an email has at most one
+unrevoked grant (which may have expired), enforced by the database.
+
 Emails and actors are normalized at every entry point (normalize_identity:
 Unicode NFC, stripped, lowercased) and stored in utf8mb4_bin columns, so
 MySQL compares them exactly like FakeUserStore does; an accent- or
@@ -136,6 +142,27 @@ CREATE TABLE IF NOT EXISTS role_changes (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
 """
 
+# unrevoked_email is the email until the grant is revoked and NULL after; a
+# unique index ignores NULLs, so it allows one unrevoked grant per email.
+_CREATE_EXTERNAL_ACCESS_GRANTS_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS external_access_grants (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    email VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    granted_by VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    reason TEXT NOT NULL,
+    created_at DATETIME(6) NOT NULL,
+    expires_at DATETIME(6) NULL,
+    revoked_at DATETIME(6) NULL,
+    revoked_by VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
+    unrevoked_email VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+        GENERATED ALWAYS AS (CASE WHEN revoked_at IS NULL THEN email ELSE NULL END) STORED,
+    UNIQUE INDEX uq_external_access_grants_unrevoked (unrevoked_email),
+    INDEX idx_external_access_grants_email (email, id),
+    CONSTRAINT chk_external_access_grants_email_lower
+        CHECK (CAST(email AS BINARY) = CAST(LOWER(email) AS BINARY))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+"""
+
 _USER_COLUMNS = (
     "email, name, picture, domain, provider, status, role, role_updated_by, role_updated_at, "
     "groups_json, claims_json, first_login_at, last_login_at, login_count, annotation_count, "
@@ -147,6 +174,10 @@ _REQUEST_COLUMNS = (
 )
 _ROLE_CHANGE_COLUMNS = (
     "id, email, field, old_value, new_value, actor, reason, request_id, created_at"
+)
+
+_GRANT_COLUMNS = (
+    "id, email, granted_by, reason, created_at, expires_at, revoked_at, revoked_by"
 )
 
 _INSERT_ROLE_CHANGE_SQL = (
@@ -182,6 +213,10 @@ class CuratorRequestIneligible(Exception):
 
 class LastActiveAdmin(Exception):
     """The change would leave no active admin."""
+
+
+class ExternalGrantNotFound(LookupError):
+    """No unrevoked external access grant for the given email."""
 
 
 # ---------------------------------------------------------------------------
@@ -237,6 +272,32 @@ class RoleChange:
     reason: Optional[str]
     request_id: Optional[int]
     created_at: datetime
+
+
+@dataclass(frozen=True)
+class ExternalAccessGrant:
+    id: int
+    email: str
+    granted_by: str
+    reason: str
+    created_at: datetime
+    expires_at: Optional[datetime]
+    revoked_at: Optional[datetime]
+    revoked_by: Optional[str]
+
+    def status(self, now: Optional[datetime] = None) -> str:
+        """"revoked", "expired" or "active" at `now` (default: the current time)."""
+        if self.revoked_at is not None:
+            return "revoked"
+        if self.expires_at is not None and to_utc(self.expires_at) <= to_utc(now or utc_now()):
+            return "expired"
+        return "active"
+
+
+@dataclass(frozen=True)
+class ExternalAccessGrantPage:
+    grants: List[ExternalAccessGrant]
+    next_cursor: Optional[str]
 
 
 @dataclass(frozen=True)
@@ -351,6 +412,20 @@ class UserStore(Protocol):
         self, *, email: Optional[str] = None, limit: int = DEFAULT_PAGE_LIMIT,
         cursor: Optional[str] = None,
     ) -> RoleChangePage: ...
+
+    async def add_external_grant(
+        self, email: str, *, granted_by: str, reason: str, expires_at: Optional[datetime] = None,
+    ) -> Tuple[ExternalAccessGrant, bool]: ...
+
+    async def revoke_external_grant(self, email: str, *, revoked_by: str) -> ExternalAccessGrant: ...
+
+    async def list_external_grants(
+        self, *, limit: int = DEFAULT_PAGE_LIMIT, cursor: Optional[str] = None,
+    ) -> ExternalAccessGrantPage: ...
+
+    async def list_active_external_grants(
+        self, at: Optional[datetime] = None,
+    ) -> List[ExternalAccessGrant]: ...
 
 
 # ---------------------------------------------------------------------------
@@ -471,6 +546,13 @@ def check_access_change(role: Optional[str], status: Optional[str]) -> None:
         check_role(role)
     if status is not None:
         check_status(status)
+
+
+def check_grant_reason(reason: Optional[str]) -> str:
+    clean = (reason or "").strip()
+    if not clean:
+        raise ValueError("reason must not be empty")
+    return clean
 
 
 def is_active_admin(role: str, status: str) -> bool:
@@ -601,6 +683,19 @@ def _request_from_row(row) -> CuratorRequest:
     )
 
 
+def _grant_from_row(row) -> ExternalAccessGrant:
+    return ExternalAccessGrant(
+        id=int(row[0]),
+        email=row[1],
+        granted_by=row[2],
+        reason=row[3],
+        created_at=_from_db(row[4]),
+        expires_at=_from_db(row[5]),
+        revoked_at=_from_db(row[6]),
+        revoked_by=row[7],
+    )
+
+
 def _role_change_from_row(row) -> RoleChange:
     return RoleChange(
         id=int(row[0]),
@@ -646,6 +741,7 @@ class UserStoreMixin:
         await cursor.execute(_CREATE_USERS_TABLE_SQL)
         await cursor.execute(_CREATE_CURATOR_REQUESTS_TABLE_SQL)
         await cursor.execute(_CREATE_ROLE_CHANGES_TABLE_SQL)
+        await cursor.execute(_CREATE_EXTERNAL_ACCESS_GRANTS_TABLE_SQL)
 
     @asynccontextmanager
     async def _user_transaction(self) -> AsyncIterator[Any]:
@@ -1215,3 +1311,106 @@ class UserStoreMixin:
         changes = [_role_change_from_row(row) for row in rows[:limit]]
         next_cursor = encode_id_cursor(changes[-1].id) if len(rows) > limit else None
         return RoleChangePage(changes=changes, next_cursor=next_cursor)
+
+    # -- External access grants ---------------------------------------------
+
+    async def _fetch_unrevoked_grant(self, cursor, email: str) -> Optional[ExternalAccessGrant]:
+        await cursor.execute(
+            f"SELECT {_GRANT_COLUMNS} FROM external_access_grants "
+            "WHERE unrevoked_email = %s FOR UPDATE",
+            (email,),
+        )
+        row = await cursor.fetchone()
+        return _grant_from_row(row) if row else None
+
+    async def add_external_grant(
+        self, email: str, *, granted_by: str, reason: str, expires_at: Optional[datetime] = None,
+    ) -> Tuple[ExternalAccessGrant, bool]:
+        """Grant access to `email`; idempotent. Returns (grant, created).
+
+        An active grant is returned unchanged (created False). An unrevoked
+        grant that has expired is closed (revoked by `granted_by`) and a new
+        one inserted, so the history keeps both."""
+        clean = normalize_email(email)
+        actor = normalize_actor(granted_by)
+        reason = check_grant_reason(reason)
+        now = _to_db(utc_now())
+        expires = _to_db(expires_at)
+        async with _store_errors("add_external_grant"):
+            async with self._user_transaction() as cursor:
+                existing = await self._fetch_unrevoked_grant(cursor, clean)
+                if existing is not None:
+                    if existing.status(_from_db(now)) == "active":
+                        return existing, False
+                    await cursor.execute(
+                        "UPDATE external_access_grants SET revoked_at = %s, revoked_by = %s WHERE id = %s",
+                        (now, actor, existing.id),
+                    )
+                await cursor.execute(
+                    "INSERT INTO external_access_grants (email, granted_by, reason, created_at, expires_at) "
+                    "VALUES (%s, %s, %s, %s, %s)",
+                    (clean, actor, reason, now, expires),
+                )
+                grant_id = int(cursor.lastrowid)
+        return ExternalAccessGrant(
+            id=grant_id, email=clean, granted_by=actor, reason=reason, created_at=_from_db(now),
+            expires_at=_from_db(expires), revoked_at=None, revoked_by=None,
+        ), True
+
+    async def revoke_external_grant(self, email: str, *, revoked_by: str) -> ExternalAccessGrant:
+        """Revoke the email's unrevoked grant (active or expired); raises
+        ExternalGrantNotFound when there is none. The row is kept."""
+        clean = normalize_email(email)
+        actor = normalize_actor(revoked_by)
+        now = _to_db(utc_now())
+        async with _store_errors("revoke_external_grant"):
+            async with self._user_transaction() as cursor:
+                existing = await self._fetch_unrevoked_grant(cursor, clean)
+                if existing is None:
+                    raise ExternalGrantNotFound(clean)
+                await cursor.execute(
+                    "UPDATE external_access_grants SET revoked_at = %s, revoked_by = %s WHERE id = %s",
+                    (now, actor, existing.id),
+                )
+        return replace(existing, revoked_at=_from_db(now), revoked_by=actor)
+
+    async def list_external_grants(
+        self, *, limit: int = DEFAULT_PAGE_LIMIT, cursor: Optional[str] = None,
+    ) -> ExternalAccessGrantPage:
+        """Every grant (active, expired and revoked), newest first."""
+        limit = check_limit(limit)
+        params: List[Any] = []
+        clause = ""
+        if cursor is not None:
+            clause = "WHERE id < %s "
+            params.append(decode_id_cursor(cursor))
+        params.append(limit + 1)
+        async with _store_errors("list_external_grants"):
+            async with self._pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        f"SELECT {_GRANT_COLUMNS} FROM external_access_grants {clause}"
+                        "ORDER BY id DESC LIMIT %s",
+                        tuple(params),
+                    )
+                    rows = await cur.fetchall()
+        grants = [_grant_from_row(row) for row in rows[:limit]]
+        next_cursor = encode_id_cursor(grants[-1].id) if len(rows) > limit else None
+        return ExternalAccessGrantPage(grants=grants, next_cursor=next_cursor)
+
+    async def list_active_external_grants(
+        self, at: Optional[datetime] = None,
+    ) -> List[ExternalAccessGrant]:
+        """Grants neither revoked nor expired at `at` (default: now)."""
+        now = _to_db(at or utc_now())
+        async with _store_errors("list_active_external_grants"):
+            async with self._pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        f"SELECT {_GRANT_COLUMNS} FROM external_access_grants "
+                        "WHERE unrevoked_email IS NOT NULL AND (expires_at IS NULL OR expires_at > %s) "
+                        "ORDER BY id",
+                        (now,),
+                    )
+                    rows = await cur.fetchall()
+        return [_grant_from_row(row) for row in rows]
