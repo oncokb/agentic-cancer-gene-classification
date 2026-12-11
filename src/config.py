@@ -227,8 +227,9 @@ class Settings(BaseSettings):
 
     # Optional verified TLS for MySQL: path to a PEM CA bundle (e.g. the RDS
     # global bundle, /app/certs/rds-global-bundle.pem in the image). When set,
-    # connections require TLS with certificate + hostname verification and
-    # refuse to fall back to plaintext; empty (the default) leaves them as-is.
+    # connections require TLS with certificate + hostname verification and a
+    # server not offering TLS is refused before authentication; empty (the
+    # default) leaves them as-is.
     # See src/mysql_tls.py.
     mysql_ssl_ca: str = ""
 

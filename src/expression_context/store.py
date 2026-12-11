@@ -513,11 +513,11 @@ class MySQLExpressionContextStore:
 
     @classmethod
     async def create(cls, maxsize: int = 2) -> "MySQLExpressionContextStore":
-        import aiomysql
-
         from src.config import settings as acgc_settings
+        from src.mysql_tls import create_mysql_pool, verify_pool_tls
 
-        pool = await aiomysql.create_pool(
+        # aiomysql.create_pool itself unless MYSQL_SSL_CA is set.
+        pool = await create_mysql_pool(
             **mysql_connection_kwargs(acgc_settings),
             autocommit=True,
             minsize=1,
@@ -525,8 +525,6 @@ class MySQLExpressionContextStore:
             pool_recycle=acgc_settings.mysql_pool_recycle_seconds,
         )
         if acgc_settings.mysql_ssl_ca:
-            from src.mysql_tls import verify_pool_tls
-
             try:
                 await verify_pool_tls(pool)
             except BaseException:

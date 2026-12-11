@@ -23,9 +23,16 @@ RUN pip install --no-cache-dir hatchling && \
     pip install --no-cache-dir -r requirements.txt
 
 # Amazon RDS CA bundle, for optional verified MySQL TLS. Not used unless a
-# deployment sets MYSQL_SSL_CA=/app/certs/rds-global-bundle.pem.
+# deployment sets MYSQL_SSL_CA=/app/certs/rds-global-bundle.pem. Downloaded
+# with a 30s timeout and up to 3 attempts, then loaded as a CA bundle so a bad
+# or empty download fails the build.
 RUN mkdir -p /app/certs && \
-    python -c "import urllib.request; urllib.request.urlretrieve('https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem', '/app/certs/rds-global-bundle.pem')" && \
+    for attempt in 1 2 3; do \
+        python -c "import urllib.request; data = urllib.request.urlopen('https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem', timeout=30).read(); open('/app/certs/rds-global-bundle.pem', 'wb').write(data)" && break; \
+        if [ "$attempt" = 3 ]; then echo "RDS CA bundle download failed" >&2; exit 1; fi; \
+        sleep 5; \
+    done && \
+    python -c "import ssl; n = ssl.create_default_context(cafile='/app/certs/rds-global-bundle.pem').cert_store_stats()['x509_ca']; assert n > 0, 'RDS CA bundle has no CA certificates'; print(f'RDS CA bundle: {n} CA certificates')" && \
     chmod 644 /app/certs/rds-global-bundle.pem
 
 COPY src/ ./src/

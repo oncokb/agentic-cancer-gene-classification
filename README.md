@@ -948,9 +948,10 @@ MYSQL_SSL_CA=/app/certs/rds-global-bundle.pem
 With it set, every MySQL pool (the run store, and the expression-context module
 when enabled) connects with certificate and hostname verification
 (`CERT_REQUIRED`, `check_hostname`), and startup fails if the bundle is missing
-or unreadable. A connection never falls back to plaintext: if the server does
-not offer TLS, the connection is refused before any statement runs, and startup
-also confirms the session cipher server-side.
+or unreadable. A connection never falls back to plaintext: if the server's
+handshake does not offer TLS, the connection is refused before any
+authentication data is sent. This applies to every connection the pool opens,
+including reconnects. Startup also confirms the session cipher server-side.
 
 - Connect via the RDS instance endpoint hostname (`MYSQL_HOST` or `DB_URL`),
   not a CNAME or RDS Proxy endpoint, because the hostname must match the

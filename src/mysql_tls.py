@@ -2,26 +2,36 @@
 
 Enabled by MYSQL_SSL_CA (a PEM CA bundle path, e.g. the RDS global bundle baked
 into the image at /app/certs/rds-global-bundle.pem). Unset, nothing changes:
-no ``ssl``/``cursorclass`` kwargs are added and connections stay plaintext, as
-local docker-compose and CI's mysql:8 expect.
+``mysql_tls_kwargs`` adds no ``ssl`` kwarg and ``create_mysql_pool`` is exactly
+``aiomysql.create_pool`` with the default Pool/Connection classes, so local
+docker-compose and CI's mysql:8 keep their plaintext connections.
 
-Set, every connection is opened with an ``ssl.create_default_context`` built
-from that bundle (CERT_REQUIRED + hostname check against the configured host),
-and is guarded against a silent plaintext fallback: aiomysql only upgrades to
-TLS when the server advertises it and otherwise carries on unencrypted. The
-guard is a ``cursorclass`` passed through aiomysql's public connection kwargs,
-so it applies to every connection a pool opens (at startup, on growth and on
-recycle) with no global patching: opening a cursor on an unencrypted
-connection raises before any statement runs. ``verify_pool_tls`` additionally
-confirms at pool creation, server-side, that the session is encrypted.
+Set, every connection uses an ``ssl.create_default_context`` built from that
+bundle (CERT_REQUIRED + hostname check against the configured host). aiomysql
+only upgrades to TLS when the server's greeting advertises CLIENT.SSL and
+otherwise carries on, authenticating and querying in plaintext. So pools are
+built from:
+
+- ``TLSRequiredConnection``: rejects a greeting without CLIENT.SSL with
+  MySQLTLSError *before any authentication data is written*, and re-checks
+  that the transport is TLS once connected. Both run inside ``_connect()``, the
+  one path aiomysql uses to open a connection, including in-place reconnects
+  from ``ping(reconnect=True)``.
+- ``TLSPool``: an aiomysql Pool whose connections (startup, growth, recycle)
+  are all ``TLSRequiredConnection``.
+
+No aiomysql module state is patched. ``verify_pool_tls`` additionally confirms
+server-side at pool creation that the session is encrypted.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import ssl
-from typing import Any, Dict
+from typing import Any, Dict, Mapping
 
 import aiomysql
+from pymysql.constants import CLIENT
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +59,19 @@ def build_ssl_context(ca_path: str) -> ssl.SSLContext:
     return context
 
 
+def mysql_tls_kwargs(ca_path: str) -> Dict[str, Any]:
+    """The ``ssl`` connection kwarg for MYSQL_SSL_CA, or ``{}`` when it is empty.
+
+    Built once per pool (the context is shared by every connection the pool
+    opens), not per query. Pass the result to ``create_mysql_pool``: a plain
+    ``aiomysql.create_pool``/``connect`` would use the context but would not
+    refuse a server that doesn't offer TLS.
+    """
+    if not ca_path:
+        return {}
+    return {"ssl": build_ssl_context(ca_path)}
+
+
 def connection_is_encrypted(conn: Any) -> bool:
     """Whether ``conn``'s transport is TLS (aiomysql exposes no public flag for this)."""
     writer = getattr(conn, "_writer", None)
@@ -58,32 +81,125 @@ def connection_is_encrypted(conn: Any) -> bool:
     return transport.get_extra_info("ssl_object") is not None
 
 
-class TLSRequiredCursor(aiomysql.Cursor):
-    """Default cursor for TLS-configured connections: refuses an unencrypted one.
+class TLSRequiredConnection(aiomysql.Connection):
+    """An aiomysql Connection that never authenticates or runs SQL without TLS.
 
-    aiomysql proceeds in plaintext when the server doesn't advertise TLS; this
-    makes such a connection unusable instead of silently sending data in clear.
+    Only used when an ``ssl`` context is configured (see ``create_mysql_pool``).
     """
 
-    def __init__(self, connection: Any, echo: bool = False):
-        if not connection_is_encrypted(connection):
+    async def _request_authentication(self) -> None:
+        # Runs right after the server greeting is parsed and before the driver
+        # writes anything: the upstream method writes the SSL request (when the
+        # server offers TLS) or, otherwise, the plaintext auth response.
+        if self._ssl_context and not (self.server_capabilities & CLIENT.SSL):
             raise MySQLTLSError(
-                "MYSQL_SSL_CA is set but this MySQL connection is not encrypted "
-                "(the server did not offer TLS); refusing to use it in plaintext"
+                f"MYSQL_SSL_CA is set but the MySQL server at {self._host!r} did not "
+                "offer TLS; refusing to authenticate in plaintext"
             )
-        super().__init__(connection, echo)
+        await super()._request_authentication()
+
+    async def _connect(self) -> None:
+        await super()._connect()
+        # Defense in depth: with CLIENT.SSL offered, upstream always upgrades
+        # (or raises), so this should never fire.
+        if self._ssl_context and not connection_is_encrypted(self):
+            self.close()
+            raise MySQLTLSError(
+                "MYSQL_SSL_CA is set but the MySQL connection is not encrypted"
+            )
 
 
-def mysql_tls_kwargs(ca_path: str) -> Dict[str, Any]:
-    """Extra aiomysql connect/create_pool kwargs for MYSQL_SSL_CA.
+class TLSPool(aiomysql.Pool):
+    """aiomysql Pool whose every connection is a ``TLSRequiredConnection``.
 
-    Empty when ``ca_path`` is empty, so callers' kwargs are unchanged. Build
-    once per pool/connection, not per query: the context is shared by every
-    connection the pool opens.
+    aiomysql's Pool opens connections only in ``_fill_free_pool`` (startup,
+    growth on acquire, and replacing recycled/dead connections) via the
+    module-level ``aiomysql.connection.connect``, with no factory hook. This
+    override is the upstream aiomysql 0.3.2 method with that one call swapped
+    for ``_open_connection``; tests/test_mysql_tls.py pins the upstream
+    source so an aiomysql upgrade forces a re-check.
     """
-    if not ca_path:
-        return {}
-    return {"ssl": build_ssl_context(ca_path), "cursorclass": TLSRequiredCursor}
+
+    async def _open_connection(self) -> TLSRequiredConnection:
+        conn = TLSRequiredConnection(echo=self._echo, loop=self._loop, **self._conn_kwargs)
+        await conn._connect()
+        return conn
+
+    async def _fill_free_pool(self, override_min):
+        # iterate over free connections and remove timed out ones
+        free_size = len(self._free)
+        n = 0
+        while n < free_size:
+            conn = self._free[-1]
+            if conn._reader.at_eof() or conn._reader.exception():
+                self._free.pop()
+                conn.close()
+
+            # On MySQL 8.0 a timed out connection sends an error packet before
+            # closing the connection, preventing us from relying on at_eof().
+            elif conn._reader.eof_received:
+                self._free.pop()
+                conn.close()
+
+            elif (self._recycle > -1 and
+                  self._loop.time() - conn.last_usage > self._recycle):
+                self._free.pop()
+                conn.close()
+
+            else:
+                self._free.rotate()
+            n += 1
+
+        while self.size < self.minsize:
+            self._acquiring += 1
+            try:
+                conn = await self._open_connection()
+                # raise exception if pool is closing
+                self._free.append(conn)
+                self._cond.notify()
+            finally:
+                self._acquiring -= 1
+        if self._free:
+            return
+
+        if override_min and (not self.maxsize or self.size < self.maxsize):
+            self._acquiring += 1
+            try:
+                conn = await self._open_connection()
+                # raise exception if pool is closing
+                self._free.append(conn)
+                self._cond.notify()
+            finally:
+                self._acquiring -= 1
+
+
+async def create_mysql_pool(**kwargs: Any) -> aiomysql.Pool:
+    """``aiomysql.create_pool``, enforcing TLS when an ``ssl`` context is given.
+
+    Without ``ssl`` this is exactly ``aiomysql.create_pool(**kwargs)``, kwargs
+    passed through untouched. With it, the pool is a ``TLSPool`` (mirroring
+    aiomysql's ``_create_pool``, with the same defaults).
+    """
+    if not kwargs.get("ssl"):
+        return await aiomysql.create_pool(**kwargs)
+    minsize = kwargs.pop("minsize", 1)
+    pool = TLSPool(
+        minsize=minsize,
+        maxsize=kwargs.pop("maxsize", 10),
+        echo=kwargs.pop("echo", False),
+        pool_recycle=kwargs.pop("pool_recycle", -1),
+        loop=asyncio.get_running_loop(),
+        **kwargs,
+    )
+    if minsize > 0:
+        try:
+            async with pool._cond:
+                await pool._fill_free_pool(False)
+        except BaseException:
+            pool.close()
+            await pool.wait_closed()
+            raise
+    return pool
 
 
 async def verify_pool_tls(pool: Any) -> str:
@@ -92,10 +208,14 @@ async def verify_pool_tls(pool: Any) -> str:
     Raises MySQLTLSError if the session reports no ``Ssl_cipher``.
     """
     async with pool.acquire() as conn:
-        async with conn.cursor() as cursor:
+        # Plain tuple cursor regardless of the connection's default cursorclass.
+        async with conn.cursor(aiomysql.Cursor) as cursor:
             await cursor.execute("SHOW SESSION STATUS LIKE 'Ssl_cipher'")
             row = await cursor.fetchone()
-    cipher = row[1] if row and len(row) > 1 else ""
+    if isinstance(row, Mapping):
+        cipher = row.get("Value")
+    else:
+        cipher = row[1] if row and len(row) > 1 else None
     if not cipher:
         raise MySQLTLSError(
             "MYSQL_SSL_CA is set but the MySQL session reports no Ssl_cipher; "
