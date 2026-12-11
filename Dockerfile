@@ -22,6 +22,12 @@ RUN pip install --no-cache-dir hatchling && \
     python -c "import tomllib; deps = tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']; open('requirements.txt', 'w').write('\n'.join(deps))" && \
     pip install --no-cache-dir -r requirements.txt
 
+# Amazon RDS CA bundle, for optional verified MySQL TLS. Not used unless a
+# deployment sets MYSQL_SSL_CA=/app/certs/rds-global-bundle.pem.
+RUN mkdir -p /app/certs && \
+    python -c "import urllib.request; urllib.request.urlretrieve('https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem', '/app/certs/rds-global-bundle.pem')" && \
+    chmod 644 /app/certs/rds-global-bundle.pem
+
 COPY src/ ./src/
 COPY benchmarks/ ./benchmarks/
 
