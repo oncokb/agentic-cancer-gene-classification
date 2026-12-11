@@ -328,6 +328,7 @@ class Settings(BaseSettings):
     auth_session_ttl_seconds: int = 604800  # 7 days
     allowed_email_domains: str = "mskcc.org,openevidence.com"
     allowed_emails: str = ""  # Optional comma-separated list of individual authorized emails
+    additional_allowed_emails: str = ""  # Individual email exceptions to the allowlists
     google_client_id: str = ""
     google_client_secret: str = ""
     google_redirect_uri: str = ""  # If left empty, computed from request or public_app_base_url
@@ -400,6 +401,12 @@ class Settings(BaseSettings):
         if not self.allowed_emails:
             return []
         return [e.strip().lower() for e in self.allowed_emails.split(",") if e.strip()]
+
+    @property
+    def additional_allowed_emails_list(self) -> List[str]:
+        if not self.additional_allowed_emails:
+            return []
+        return [e.strip().lower() for e in self.additional_allowed_emails.split(",") if e.strip()]
 
     @property
     def bootstrap_admin_emails_list(self) -> List[str]:

@@ -145,6 +145,12 @@ Turning on OpenEvidence also needs these (see `.env.example`):
 > [API user guide](docs/api.md). This section covers the same feature in more
 > operational detail.
 
+`ALLOWED_EMAIL_DOMAINS` restricts access by domain, and `ALLOWED_EMAILS`, when
+set, further restricts access to listed emails in those domains. To admit
+individual external collaborators regardless of either restriction, set
+`ADDITIONAL_ALLOWED_EMAILS` to a comma-separated list such as
+`collaborator@example.com`. It is empty by default; matching is case-insensitive.
+
 When `AUTH_ENABLED=true`, scripts can call the `/v1/*` API with a personal
 ACGC API key instead of a browser session. (The [Third-Party API Keys](#third-party-api-keys-used-by-acgc) section is about
 *third-party* keys ACGC itself uses; this one is about keys for calling ACGC.)
@@ -162,7 +168,7 @@ ACGC API key instead of a browser session. (The [Third-Party API Keys](#third-pa
   recovered — revoke it and create a new one.
 - A key stops working when it is revoked, when it expires (optional
   `expires_in_days`, max `API_KEY_MAX_EXPIRES_IN_DAYS`), or when its owner no
-  longer passes `ALLOWED_EMAIL_DOMAINS` / `ALLOWED_EMAILS`.
+  no longer passes the email access rules below.
 - Each key is limited to `API_KEY_RATE_LIMIT_PER_MINUTE` requests per minute
   (default 60, shared across workers via Redis; per-process in-memory fallback
   if Redis is unreachable). Over the limit you get `429` with `Retry-After`.

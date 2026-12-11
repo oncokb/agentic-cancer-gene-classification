@@ -77,6 +77,20 @@ def test_is_email_allowed_with_user_allowlist(monkeypatch):
     assert "not on the authorized user list" in reason
 
 
+
+def test_additional_allowed_emails_override(monkeypatch):
+    monkeypatch.setattr(settings, "allowed_email_domains", "mskcc.org")
+    monkeypatch.setattr(settings, "allowed_emails", "curator@mskcc.org")
+    monkeypatch.setattr(settings, "additional_allowed_emails", " , Collaborator@Example.com , ")
+
+    assert settings.additional_allowed_emails_list == ["collaborator@example.com"]
+    assert is_email_allowed("  COLLABORATOR@example.COM  ")[0]
+    assert not is_email_allowed("unlisted@gmail.com")[0]
+    assert is_email_allowed("curator@mskcc.org")[0]
+    assert not is_email_allowed("other@mskcc.org")[0]
+    assert not is_email_allowed("invalid-email")[0]
+
+
 def test_session_token_lifecycle(monkeypatch):
     monkeypatch.setattr(settings, "auth_secret_key", "test-secret-key-1234567890-abcdef")
     monkeypatch.setattr(settings, "allowed_email_domains", "mskcc.org,openevidence.com")

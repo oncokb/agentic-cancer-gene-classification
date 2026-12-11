@@ -663,6 +663,9 @@ def is_email_allowed(email: str) -> Tuple[bool, str]:
     if "@" not in clean_email:
         return False, "Invalid email address format."
 
+    if clean_email in settings.additional_allowed_emails_list:
+        return True, "Authorized"
+
     domain = clean_email.split("@")[-1]
     allowed_domains = settings.allowed_domains_list
 
