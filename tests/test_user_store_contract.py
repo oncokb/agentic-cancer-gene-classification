@@ -988,3 +988,17 @@ async def test_external_grant_validation_and_pagination(store, email):
     assert ids[0] in [g.id for g in second.grants]
     with pytest.raises(ValueError):
         await store.list_external_grants(cursor="!!")
+
+
+async def test_concurrent_external_grant_adds_create_one_grant(store, email):
+    """Concurrent adds for one email deadlock or hit the unique index on
+    MySQL; the losers retry and return the winner's grant."""
+    for round_ in range(5):
+        address = email(f"racer{round_}")
+        results = await asyncio.gather(*[
+            store.add_external_grant(address, granted_by=email(f"admin{i}"), reason=f"r{i}") for i in range(10)
+        ])
+        assert sum(created for _, created in results) == 1
+        assert len({grant.id for grant, _ in results}) == 1
+        rows = [g for g in (await store.list_external_grants(limit=500)).grants if g.email == address]
+        assert len(rows) == 1 and rows[0].status() == "active"

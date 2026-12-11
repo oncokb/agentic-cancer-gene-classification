@@ -37,6 +37,7 @@ import base64
 import binascii
 import json
 import logging
+import random
 import unicodedata
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
@@ -68,6 +69,12 @@ _ER_DUP_ENTRY = 1062
 _ER_LOCK_DEADLOCK = 1213
 # change_user_access retries a transaction InnoDB chose as a deadlock victim.
 _DEADLOCK_ATTEMPTS = 3
+# add_external_grant retries a transaction that lost a race for the same
+# email: concurrent adds take gap locks on the missing row, so all but one
+# deadlock (1213) or hit the unique index (1062). A retry finds the winner's
+# grant and returns it, keeping the add idempotent.
+_GRANT_ADD_ATTEMPTS = 8
+_GRANT_ADD_RETRY_MAX_SECONDS = 0.05
 
 _CREATE_USERS_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS users (
@@ -1334,8 +1341,25 @@ class UserStoreMixin:
         clean = normalize_email(email)
         actor = normalize_actor(granted_by)
         reason = check_grant_reason(reason)
-        now = _to_db(utc_now())
         expires = _to_db(expires_at)
+        for attempt in range(1, _GRANT_ADD_ATTEMPTS + 1):
+            try:
+                return await self._add_external_grant_once(clean, actor, reason, expires)
+            except UserStoreUnavailable as exc:
+                cause = exc.__cause__
+                lost_race = (
+                    isinstance(cause, pymysql.err.MySQLError)
+                    and bool(cause.args) and cause.args[0] in (_ER_LOCK_DEADLOCK, _ER_DUP_ENTRY)
+                )
+                if not lost_race or attempt == _GRANT_ADD_ATTEMPTS:
+                    raise
+            await asyncio.sleep(random.uniform(0, _GRANT_ADD_RETRY_MAX_SECONDS))
+        raise AssertionError("unreachable")
+
+    async def _add_external_grant_once(
+        self, clean: str, actor: str, reason: str, expires: Optional[datetime],
+    ) -> Tuple[ExternalAccessGrant, bool]:
+        now = _to_db(utc_now())
         async with _store_errors("add_external_grant"):
             async with self._user_transaction() as cursor:
                 existing = await self._fetch_unrevoked_grant(cursor, clean)
