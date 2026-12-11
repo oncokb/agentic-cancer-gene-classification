@@ -226,6 +226,11 @@ class ExternalGrantNotFound(LookupError):
     """No unrevoked external access grant for the given email."""
 
 
+class ExternalGrantChanged(Exception):
+    """The email's unrevoked grant is not the one the caller meant to revoke
+    (it was revoked and replaced since the caller read it)."""
+
+
 # ---------------------------------------------------------------------------
 # Records
 # ---------------------------------------------------------------------------
@@ -424,7 +429,9 @@ class UserStore(Protocol):
         self, email: str, *, granted_by: str, reason: str, expires_at: Optional[datetime] = None,
     ) -> Tuple[ExternalAccessGrant, bool]: ...
 
-    async def revoke_external_grant(self, email: str, *, revoked_by: str) -> ExternalAccessGrant: ...
+    async def revoke_external_grant(
+        self, email: str, *, revoked_by: str, grant_id: Optional[int] = None,
+    ) -> ExternalAccessGrant: ...
 
     async def list_external_grants(
         self, *, limit: int = DEFAULT_PAGE_LIMIT, cursor: Optional[str] = None,
@@ -1381,9 +1388,12 @@ class UserStoreMixin:
             expires_at=_from_db(expires), revoked_at=None, revoked_by=None,
         ), True
 
-    async def revoke_external_grant(self, email: str, *, revoked_by: str) -> ExternalAccessGrant:
+    async def revoke_external_grant(
+        self, email: str, *, revoked_by: str, grant_id: Optional[int] = None,
+    ) -> ExternalAccessGrant:
         """Revoke the email's unrevoked grant (active or expired); raises
-        ExternalGrantNotFound when there is none. The row is kept."""
+        ExternalGrantNotFound when there is none, and ExternalGrantChanged when
+        `grant_id` is given and isn't that grant's id. The row is kept."""
         clean = normalize_email(email)
         actor = normalize_actor(revoked_by)
         now = _to_db(utc_now())
@@ -1392,6 +1402,8 @@ class UserStoreMixin:
                 existing = await self._fetch_unrevoked_grant(cursor, clean)
                 if existing is None:
                     raise ExternalGrantNotFound(clean)
+                if grant_id is not None and existing.id != grant_id:
+                    raise ExternalGrantChanged(clean)
                 await cursor.execute(
                     "UPDATE external_access_grants SET revoked_at = %s, revoked_by = %s WHERE id = %s",
                     (now, actor, existing.id),

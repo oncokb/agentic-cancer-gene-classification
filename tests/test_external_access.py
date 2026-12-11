@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timedelta, timezone
+import time
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 from urllib.parse import quote
 
@@ -44,6 +45,14 @@ PROTECTED = "/v1/annotate/jobs/nonexistent-id"  # require_auth; 404 once authent
 
 def revoke_url(email: str) -> str:
     return f"{GRANTS}/{quote(email, safe='')}/revoke"
+
+
+def current_grant_id(store: FakeUserStore, email: str = GUEST) -> int:
+    return next(g.id for g in store._grants if g.email == email and g.revoked_at is None)
+
+
+def revoke(client: TestClient, store: FakeUserStore, email: str = GUEST):
+    return client.post(revoke_url(email), json={"grant_id": current_grant_id(store, email)})
 
 
 @pytest.fixture
@@ -125,15 +134,19 @@ def test_add_list_and_revoke_record_the_acting_admins(store):
     assert again.json()["grant"]["id"] == body["grant"]["id"]
     assert again.json()["grant"]["reason"] == "volunteer"
 
-    revoked = admin.post(revoke_url(GUEST), json={})
+    grant_id = {"grant_id": body["grant"]["id"]}
+    revoked = admin.post(revoke_url(GUEST), json=grant_id)
     assert revoked.status_code == 200
     assert revoked.json()["grant"]["status"] == "revoked"
     assert revoked.json()["grant"]["revoked_by"] == ADMIN
-    assert admin.post(revoke_url(GUEST), json={}).status_code == 404
+    assert admin.post(revoke_url(GUEST), json=grant_id).status_code == 404
+    assert admin.post(revoke_url(GUEST), json={}).status_code == 422  # grant_id is required
 
-    regrant = admin.post(GRANTS, json={"email": GUEST, "reason": "back", "expires_on": "2999-01-31"})
+    expires_on = datetime.now(timezone.utc).date() + timedelta(days=30)
+    regrant = admin.post(GRANTS, json={"email": GUEST, "reason": "back", "expires_on": expires_on.isoformat()})
     assert regrant.json()["created"] is True
-    assert regrant.json()["grant"]["expires_at"].startswith("2999-02-01T00:00:00")
+    # Access lasts through the end of expires_on (UTC).
+    assert regrant.json()["grant"]["expires_at"].startswith(f"{expires_on + timedelta(days=1)}T00:00:00")
 
     listing = admin.get(GRANTS)
     assert listing.status_code == 200
@@ -176,6 +189,16 @@ def test_expired_grant_can_be_regranted_and_keeps_history(store):
         ({"email": GUEST}, 422, None),
         ({"email": "someone@MSKCC.org", "reason": "x"}, 409, "no grant is needed"),
         ({"email": GUEST, "reason": "x", "expires_on": "2000-01-01"}, 422, "today or later"),
+        ({"email": ".guest@example.com", "reason": "x"}, 422, "valid email"),
+        ({"email": "guest.@example.com", "reason": "x"}, 422, "valid email"),
+        ({"email": "guest..name@example.com", "reason": "x"}, 422, "valid email"),
+        ({"email": "guest@-example.com", "reason": "x"}, 422, "valid email"),
+        ({"email": "guest@example-.com", "reason": "x"}, 422, "valid email"),
+        ({"email": "guest@example", "reason": "x"}, 422, "valid email"),
+        ({"email": "x" * 65 + "@example.com", "reason": "x"}, 422, "valid email"),
+        ({"email": GUEST, "reason": "x", "expires_on": "9999-12-31"}, 422, "within"),
+        ({"email": GUEST, "reason": "x", "expires_on": (date.today() + timedelta(days=5 * 365 + 2)).isoformat()},
+         422, "within"),
     ],
 )
 def test_add_validation(store, payload, status_code, detail):
@@ -192,18 +215,35 @@ def test_non_admins_are_refused(store):
     assert viewer.get(GRANTS).status_code == 403
     assert viewer.post(GRANTS, json={"email": GUEST, "reason": "x"}).status_code == 403
     grant(store)
-    assert viewer.post(revoke_url(GUEST), json={}).status_code == 403
+    assert viewer.post(revoke_url(GUEST), json={"grant_id": current_grant_id(store)}).status_code == 403
     assert TestClient(app).get(GRANTS).status_code == 401
     assert [g.status() for g in store._grants] == ["active"]
 
 
-def test_writes_need_same_origin_json_for_sessions_but_not_api_keys(store, keys):
+def test_writes_need_same_origin_json(store):
     cross = session(ADMIN, same_origin=False)
     assert cross.post(GRANTS, json={"email": GUEST, "reason": "x"}).status_code == 403
+    assert session(ADMIN).post(GRANTS, content="email=x", headers={"Content-Type": "text/plain"}).status_code == 415
+    assert store._grants == []
+
+
+def test_admin_api_keys_are_refused_on_every_endpoint(store, keys):
+    """Grants are managed from a browser session only: an admin-owned API key
+    gets 403 on list, add and revoke, while the same admin's session works."""
+    grant(store)
     headers = api_key_headers(keys, ADMIN)
-    response = TestClient(app).post(GRANTS, json={"email": GUEST, "reason": "script"}, headers=headers)
-    assert response.status_code == 200
-    assert response.json()["grant"]["granted_by"] == ADMIN
+    client = TestClient(app, headers=headers)
+    listing = client.get(GRANTS)
+    assert listing.status_code == 403
+    assert "API keys" in listing.json()["detail"]
+    assert client.post(GRANTS, json={"email": "other@example.com", "reason": "script"}).status_code == 403
+    assert client.post(revoke_url(GUEST), json={"grant_id": current_grant_id(store)}).status_code == 403
+    assert [(g.email, g.status()) for g in store._grants] == [(GUEST, "active")]
+
+    admin = session(ADMIN)
+    assert admin.get(GRANTS).status_code == 200
+    assert admin.post(GRANTS, json={"email": "other@example.com", "reason": "browser"}).status_code == 200
+    assert revoke(admin, store).status_code == 200
 
 
 def test_redis_backend_is_read_only(keys, monkeypatch):
@@ -214,7 +254,7 @@ def test_redis_backend_is_read_only(keys, monkeypatch):
     listing = admin.get(GRANTS).json()
     assert listing == {"grants": [], "next_cursor": None, "env_emails": [ENV_GUEST], "writable": False}
     assert admin.post(GRANTS, json={"email": GUEST, "reason": "x"}).status_code == 409
-    assert admin.post(revoke_url(GUEST), json={}).status_code == 409
+    assert admin.post(revoke_url(GUEST), json={"grant_id": 1}).status_code == 409
 
 
 def test_store_failure_is_503(store):
@@ -243,7 +283,7 @@ def test_google_login_accepted_for_grant_then_refused_after_revoke(store):
     accepted = oauth_login("google", GUEST)
     assert accepted.status_code == 303
     assert settings.auth_cookie_name in accepted.cookies
-    session(ADMIN).post(revoke_url(GUEST), json={})
+    revoke(session(ADMIN), store)
     refused = oauth_login("google", GUEST)
     assert refused.status_code == 403
     assert settings.auth_cookie_name not in refused.cookies
@@ -327,7 +367,7 @@ def test_session_recheck_sees_revocation_immediately(store):
     grant(store)
     guest = guest_session()
     assert guest.get(PROTECTED).status_code == 404
-    session(ADMIN).post(revoke_url(GUEST), json={})
+    revoke(session(ADMIN), store)
     assert guest.get(PROTECTED).status_code == 401
 
 
@@ -341,7 +381,7 @@ def test_api_key_owner_recheck_sees_revocation(store, keys):
     put(GUEST, "viewer")
     headers = api_key_headers(keys, GUEST)
     assert TestClient(app).get(PROTECTED, headers=headers).status_code == 404
-    session(ADMIN).post(revoke_url(GUEST), json={})
+    revoke(session(ADMIN), store)
     assert TestClient(app).get(PROTECTED, headers=headers).status_code == 401
 
 
@@ -349,7 +389,7 @@ def test_other_process_sees_revocation_within_ttl(store, monkeypatch):
     """A revocation made by another process (directly in the store, no local
     invalidation) applies once this process's copy is older than the TTL."""
     clock = [1000.0]
-    monkeypatch.setattr(auth_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(auth_module, "_monotonic", lambda: clock[0])
     grant(store)
     guest = guest_session()
     assert guest.get(PROTECTED).status_code == 404
@@ -363,7 +403,7 @@ def test_other_process_sees_revocation_within_ttl(store, monkeypatch):
 
 def test_stale_copy_is_never_honored(store, monkeypatch):
     clock = [1000.0]
-    monkeypatch.setattr(auth_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(auth_module, "_monotonic", lambda: clock[0])
     grant(store)
     asyncio.run(refresh_external_grants())
     assert is_email_allowed(GUEST, provider="google")[0]
@@ -420,3 +460,150 @@ def test_dev_session_of_granted_address_needs_dev_login_or_dev_mode(store, monke
     assert guest.get(PROTECTED).status_code == (404 if allowed else 401)
     assert is_email_allowed(GUEST, provider="dev")[0] == allowed
     assert is_email_allowed(GUEST, provider="google")[0]
+
+
+def test_expiry_up_to_five_years_is_accepted(store):
+    expires_on = (datetime.now(timezone.utc).date() + timedelta(days=5 * 365)).isoformat()
+    response = session(ADMIN).post(GRANTS, json={"email": GUEST, "reason": "x", "expires_on": expires_on})
+    assert response.status_code == 200, response.text
+
+
+def test_stale_revoke_confirmation_does_not_revoke_the_replacement(store):
+    """An admin confirms revoking grant A after another admin revoked A and
+    granted B: the request names A, so it's refused and B stays active."""
+    admin = session(ADMIN)
+    first = admin.post(GRANTS, json={"email": GUEST, "reason": "first"}).json()["grant"]["id"]
+    assert revoke(admin, store).status_code == 200
+    second = admin.post(GRANTS, json={"email": GUEST, "reason": "second"}).json()["grant"]["id"]
+    stale = admin.post(revoke_url(GUEST), json={"grant_id": first})
+    assert stale.status_code == 409
+    assert "Reload" in stale.json()["detail"]
+    assert current_grant_id(store) == second
+    assert [g.status() for g in store._grants if g.id == second] == ["active"]
+    assert admin.post(revoke_url(GUEST), json={"grant_id": second}).status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# Refresh can't stall auth
+# ---------------------------------------------------------------------------
+
+
+def _slow_failing_read(store: FakeUserStore, delay: float = 6.0):
+    calls = []
+
+    async def read(at=None):
+        calls.append(time.monotonic())
+        await asyncio.sleep(delay)
+        raise RuntimeError("store too slow")
+
+    store.list_active_external_grants = read
+    return calls
+
+
+def test_slow_failing_read_bounds_waiters_and_backs_off_from_the_failure(store, monkeypatch):
+    """A read that would take 6s then fail is cut off at the deadline; queued
+    verifications wait about that long, not 6s; there's exactly one read
+    until EXTERNAL_GRANTS_RETRY_SECONDS after the failure."""
+    monkeypatch.setattr(settings, "external_grants_refresh_timeout_seconds", 0.2)
+    grant(store)
+    calls = _slow_failing_read(store)
+    clock = [1000.0]
+    monkeypatch.setattr(auth_module, "_monotonic", lambda: clock[0])
+
+    async def scenario():
+        started = time.monotonic()
+        results = await asyncio.gather(*[auth_module._verify_session(_guest_token()) for _ in range(5)])
+        return time.monotonic() - started, results
+
+    put(GUEST, "viewer")
+    elapsed, results = asyncio.run(scenario())
+    assert elapsed < 2.0
+    assert len(calls) == 1
+    assert all(user is None and reason == "invalid" for user, reason in results)  # DB grant refused
+    clock[0] += auth_module.EXTERNAL_GRANTS_RETRY_SECONDS - 0.1
+    asyncio.run(auth_module._verify_session(_guest_token()))
+    assert len(calls) == 1  # still backing off, measured from the failure
+    clock[0] += 0.1
+    asyncio.run(auth_module._verify_session(_guest_token()))
+    assert len(calls) == 2
+
+
+def test_backoff_is_measured_from_the_failure_not_the_start(store, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(auth_module, "_monotonic", lambda: clock[0])
+
+    async def read(at=None):
+        clock[0] += 6.0  # the read takes 6s (fake clock) and then fails
+        raise RuntimeError("down")
+
+    store.list_active_external_grants = read
+    asyncio.run(refresh_external_grants())
+    assert auth_module._external_grants_next_attempt == 1006.0 + auth_module.EXTERNAL_GRANTS_RETRY_SECONDS
+
+
+def _guest_token(email: str = GUEST) -> str:
+    return create_session_token(AuthenticatedUser(email=email, name="Guest", domain=email.split("@")[1]))
+
+
+def test_domain_and_malformed_sessions_never_wait_on_a_slow_refresh(store, monkeypatch):
+    monkeypatch.setattr(settings, "external_grants_refresh_timeout_seconds", 5.0)
+    grant(store)
+    calls = _slow_failing_read(store, delay=4.0)
+
+    async def scenario():
+        slow = asyncio.create_task(auth_module._verify_session(_guest_token()))
+        await asyncio.sleep(0.05)
+        assert len(calls) == 1 and not slow.done()  # the grants read is in flight
+        started = time.monotonic()
+        domain_user = await auth_module._verify_session(_guest_token(VIEWER))
+        malformed = await auth_module._verify_session("not-a-token")
+        forged = await auth_module._verify_session(_guest_token() + "x")
+        elapsed = time.monotonic() - started
+        slow.cancel()
+        return elapsed, domain_user, malformed, forged
+
+    put(GUEST, "viewer")
+    elapsed, domain_user, malformed, forged = asyncio.run(scenario())
+    assert elapsed < 0.5
+    assert domain_user[0] is not None and domain_user[0].email == VIEWER
+    assert malformed == (None, "invalid") and forged == (None, "invalid")
+    assert len(calls) == 1
+
+
+def test_warm_cache_expiring_during_an_outage_refuses_db_grants_only(store, monkeypatch):
+    monkeypatch.setattr(settings, "additional_allowed_emails", ENV_GUEST)
+    clock = [1000.0]
+    monkeypatch.setattr(auth_module, "_monotonic", lambda: clock[0])
+    grant(store)
+    asyncio.run(refresh_external_grants())
+    assert is_email_allowed(GUEST, provider="google")[0]
+
+    async def outage(at=None):
+        raise RuntimeError("grants table unreachable")
+
+    store.list_active_external_grants = outage  # only the grants read fails
+    clock[0] += auth_module.EXTERNAL_GRANTS_TTL_SECONDS
+    asyncio.run(auth_module.refresh_external_grants_for(GUEST))
+    assert not is_email_allowed(GUEST, provider="google")[0]
+    assert is_email_allowed(ENV_GUEST, provider="google")[0]
+    assert is_email_allowed(VIEWER, provider="google")[0]
+    put(GUEST, "viewer")
+    put(ENV_GUEST, "viewer")
+    assert asyncio.run(auth_module._verify_session(_guest_token()))[0] is None
+    assert asyncio.run(auth_module._verify_session(_guest_token(ENV_GUEST)))[0] is not None
+
+
+def test_refresh_is_skipped_when_grants_cannot_decide(store, monkeypatch):
+    monkeypatch.setattr(settings, "additional_allowed_emails", ENV_GUEST)
+    calls = []
+
+    async def read(at=None):
+        calls.append(1)
+        return []
+
+    store.list_active_external_grants = read
+    for email in (VIEWER, ENV_GUEST, "not-an-email", ""):
+        asyncio.run(auth_module.refresh_external_grants_for(email))
+    assert calls == []
+    asyncio.run(auth_module.refresh_external_grants_for(GUEST))
+    assert calls == [1]

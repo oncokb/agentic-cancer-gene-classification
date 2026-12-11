@@ -329,6 +329,9 @@ class Settings(BaseSettings):
     allowed_email_domains: str = "mskcc.org,openevidence.com"
     allowed_emails: str = ""  # Optional comma-separated list of individual authorized emails
     additional_allowed_emails: str = ""  # Individual email exceptions to the allowlists
+    # Deadline for reading admin-managed external access grants; on timeout
+    # DB grants are not honored (ADDITIONAL_ALLOWED_EMAILS still is).
+    external_grants_refresh_timeout_seconds: float = Field(default=2.0, gt=0, le=30)
     google_client_id: str = ""
     google_client_secret: str = ""
     google_redirect_uri: str = ""  # If left empty, computed from request or public_app_base_url

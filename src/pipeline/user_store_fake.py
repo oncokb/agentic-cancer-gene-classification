@@ -33,6 +33,7 @@ from src.pipeline.user_store import (
     DuplicatePendingCuratorRequest,
     ExternalAccessGrant,
     ExternalAccessGrantPage,
+    ExternalGrantChanged,
     ExternalGrantNotFound,
     LastActiveAdmin,
     LoginIdentity,
@@ -497,7 +498,9 @@ class FakeUserStore:
             self._grants.append(grant)
             return grant, True
 
-    async def revoke_external_grant(self, email: str, *, revoked_by: str) -> ExternalAccessGrant:
+    async def revoke_external_grant(
+        self, email: str, *, revoked_by: str, grant_id: Optional[int] = None,
+    ) -> ExternalAccessGrant:
         clean = normalize_email(email)
         actor = normalize_actor(revoked_by)
         self._check_available("revoke_external_grant")
@@ -505,6 +508,8 @@ class FakeUserStore:
             index = self._unrevoked_grant_index(clean)
             if index is None:
                 raise ExternalGrantNotFound(clean)
+            if grant_id is not None and self._grants[index].id != grant_id:
+                raise ExternalGrantChanged(clean)
             revoked = replace(self._grants[index], revoked_at=_db_time(), revoked_by=actor)
             self._grants[index] = revoked
             return revoked

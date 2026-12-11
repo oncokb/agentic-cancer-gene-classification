@@ -454,6 +454,7 @@ test("external access: revoke asks for confirmation, encodes the email and reloa
   await e.nodes["external-confirm-ok"].fire("click");
   assert.strictEqual(e.calls[1].url, "/v1/admin/external-access/a%2Fb%40example.com/revoke");
   assert.strictEqual(e.calls[1].init.method, "POST");
+  assert.deepStrictEqual(JSON.parse(e.calls[1].init.body), { grant_id: slashed.id });
   assert.ok(e.nodes["external-confirm"].hidden);
   assert.deepStrictEqual(grantRows(e)[0].children[6].children, []);
 });
@@ -469,6 +470,24 @@ test("external access: cancelling the confirmation sends nothing; a failed revok
   await e.nodes["external-confirm-ok"].fire("click");
   assert.ok(!e.nodes["external-confirm"].hidden);
   assert.strictEqual(e.nodes["external-confirm-error"].textContent, "boom");
+});
+
+test("external access: a stale revoke (409) keeps the dialog open with the reason and reloads the list", async () => {
+  const stale = grantRow("collaborator@example.com", "active", { id: 4 });
+  const replacement = grantRow("collaborator@example.com", "active", { id: 9 });
+  const e = externalEnv([
+    grantsPage([stale]),
+    response({ detail: "This grant was already revoked and replaced by a newer one. Reload the list and try again." }, 409),
+    grantsPage([replacement]),
+  ]);
+  await e.section.init();
+  e.section.openConfirm(e.section.state.grants[0]);
+  await e.nodes["external-confirm-ok"].fire("click");
+  assert.deepStrictEqual(JSON.parse(e.calls[1].init.body), { grant_id: 4 });
+  assert.ok(!e.nodes["external-confirm"].hidden);
+  assert.ok(e.nodes["external-confirm-error"].textContent.includes("replaced by a newer one"));
+  assert.strictEqual(e.calls[2].url, "/v1/admin/external-access?limit=50");
+  assert.strictEqual(e.section.state.grants[0].id, 9);
 });
 
 (async () => {

@@ -666,8 +666,13 @@ def get_auth_secret_key() -> str:
 # honored (is_email_allowed fails closed), so a call site that skipped the
 # refresh denies granted users rather than honoring stale grants.
 EXTERNAL_GRANTS_TTL_SECONDS = 30.0
-# After a failed read, wait this long before trying the store again.
+# After a failed or timed-out read, wait this long (from the failure) before
+# trying the store again.
 EXTERNAL_GRANTS_RETRY_SECONDS = 5.0
+
+# The clock for the grant cache; tests replace it (never time.monotonic itself,
+# which the event loop also reads).
+_monotonic = time.monotonic
 
 # email -> expires_at (None: no expiry), as of _external_grants_loaded_at.
 _external_grants: Dict[str, Optional[datetime]] = {}
@@ -703,36 +708,65 @@ async def refresh_external_grants() -> None:
         if _external_grants_loaded_at is not None:
             invalidate_external_grants()
         return
-    if _external_grants_fresh(time.monotonic()):
+    now = _monotonic()
+    if _external_grants_fresh(now) or now < _external_grants_next_attempt:
         return
+    # One reader at a time; the read has a deadline, so a waiter waits at
+    # most about EXTERNAL_GRANTS_REFRESH_TIMEOUT_SECONDS.
     async with _external_grants_lock:
-        now = time.monotonic()
-        if _external_grants_fresh(now) or now < _external_grants_next_attempt:
+        started = _monotonic()
+        if _external_grants_fresh(started) or started < _external_grants_next_attempt:
             return
         generation = _external_grants_generation
         try:
-            grants = await _mysql_store().list_active_external_grants()
+            grants = await asyncio.wait_for(
+                _mysql_store().list_active_external_grants(),
+                timeout=settings.external_grants_refresh_timeout_seconds,
+            )
         except Exception as exc:
+            reason = (
+                f"no answer within {settings.external_grants_refresh_timeout_seconds}s"
+                if isinstance(exc, (asyncio.TimeoutError, TimeoutError))
+                else describe_store_error(exc)
+            )
             logger.warning(
-                "External access grants unavailable; only ADDITIONAL_ALLOWED_EMAILS is honored: %s",
-                describe_store_error(exc),
+                "External access grants unavailable; only ADDITIONAL_ALLOWED_EMAILS is honored: %s", reason,
             )
             if generation == _external_grants_generation:
                 _external_grants = {}
                 _external_grants_loaded_at = None
-                _external_grants_next_attempt = now + EXTERNAL_GRANTS_RETRY_SECONDS
+                _external_grants_next_attempt = _monotonic() + EXTERNAL_GRANTS_RETRY_SECONDS
             return
         if generation != _external_grants_generation:
             return  # an admin change landed while reading; the next call reloads
         _external_grants = {g.email: g.expires_at for g in grants}
-        _external_grants_loaded_at = now
+        _external_grants_loaded_at = started
         _external_grants_next_attempt = 0.0
+
+
+def grants_may_decide(email: str) -> bool:
+    """Whether a DB grant could change is_email_allowed for `email`: not for
+    malformed addresses, addresses the allowlists admit, or addresses already
+    in ADDITIONAL_ALLOWED_EMAILS."""
+    clean_email = (email or "").strip().lower()
+    return (
+        "@" in clean_email
+        and not is_normally_allowed(clean_email)
+        and clean_email not in settings.additional_allowed_emails_list
+    )
+
+
+async def refresh_external_grants_for(email: str) -> None:
+    """refresh_external_grants, only when the decision for `email` depends on
+    grants, so domain users never wait on (or for) the grants read."""
+    if grants_may_decide(email):
+        await refresh_external_grants()
 
 
 def has_external_grant(clean_email: str) -> bool:
     """Whether this process's fresh copy holds an active grant for the
     (stripped, lowercased) email. A stale or missing copy grants nothing."""
-    if not mysql_user_store_enabled() or not _external_grants_fresh(time.monotonic()):
+    if not mysql_user_store_enabled() or not _external_grants_fresh(_monotonic()):
         return False
     if clean_email not in _external_grants:
         return False
@@ -761,7 +795,7 @@ def is_email_allowed(email: str, provider: Optional[str] = None) -> Tuple[bool, 
     Addresses outside those lists may still sign in with Google (or dev
     login) when listed in ADDITIONAL_ALLOWED_EMAILS or holding an active
     admin-managed grant; DB grants are read from the copy loaded by
-    refresh_external_grants, which async callers await first.
+    refresh_external_grants_for, which async callers await first.
     """
     clean_email = email.strip().lower()
     if "@" not in clean_email:
@@ -840,6 +874,34 @@ def create_session_token(user: AuthenticatedUser, ttl_seconds: Optional[int] = N
     sig_b64 = base64.urlsafe_b64encode(sig).decode("utf-8").rstrip("=")
 
     return f"{payload_b64}.{sig_b64}"
+
+
+def _verified_session_payload(token: str) -> Optional[Dict[str, Any]]:
+    """The payload of a token with a valid signature that hasn't expired."""
+    if not token or "." not in token:
+        return None
+    try:
+        payload_b64, sig_b64 = token.split(".", 1)
+        secret = get_auth_secret_key().encode("utf-8")
+        expected_sig = hmac.new(secret, payload_b64.encode("utf-8"), hashlib.sha256).digest()
+        expected_sig_b64 = base64.urlsafe_b64encode(expected_sig).decode("utf-8").rstrip("=")
+        if not hmac.compare_digest(sig_b64, expected_sig_b64):
+            return None
+        padding = "=" * (-len(payload_b64) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64 + padding).decode("utf-8"))
+        if not isinstance(payload, dict) or payload.get("exp", 0) < int(time.time()):
+            return None
+        return payload
+    except Exception:
+        return None
+
+
+def session_token_email(token: str) -> Optional[str]:
+    """The email of a validly signed, unexpired session token, else None.
+    No allowlist check (decode_session_token does that)."""
+    payload = _verified_session_payload(token)
+    email = payload.get("email") if payload else None
+    return email.strip().lower() if isinstance(email, str) else None
 
 
 def decode_session_token(token: str) -> Optional[AuthenticatedUser]:
@@ -1218,7 +1280,12 @@ def get_current_user(request: Request) -> Optional[AuthenticatedUser]:
 
 
 async def _verify_session(token: str) -> Tuple[Optional[AuthenticatedUser], Optional[str]]:
-    await refresh_external_grants()
+    # Signature and expiry first: a malformed or expired token never waits on
+    # the grants read, and only an address grants could admit triggers it.
+    email = session_token_email(token)
+    if email is None:
+        return None, "invalid"
+    await refresh_external_grants_for(email)
     claims = decode_session_token(token)
     if claims is None:
         return None, "invalid"
@@ -1298,7 +1365,7 @@ async def _verify_api_key(request: Request, plaintext: str) -> Tuple[Optional[Au
     # Re-check the owner against the live allowlist so offboarded users and
     # domains lose access even though their key was never revoked.
     owner_email = record.owner_email.strip().lower()
-    await refresh_external_grants()
+    await refresh_external_grants_for(owner_email)
     # Keys are created only through an authenticated session; existing records
     # do not retain the provider that created them.
     allowed, reason = is_email_allowed(owner_email, provider="api_key")

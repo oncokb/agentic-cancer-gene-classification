@@ -1002,3 +1002,16 @@ async def test_concurrent_external_grant_adds_create_one_grant(store, email):
         assert len({grant.id for grant, _ in results}) == 1
         rows = [g for g in (await store.list_external_grants(limit=500)).grants if g.email == address]
         assert len(rows) == 1 and rows[0].status() == "active"
+
+
+async def test_revoke_with_a_stale_grant_id_is_refused(store, email):
+    address = email("replaced")
+    admin = email("admin")
+    first, _ = await store.add_external_grant(address, granted_by=admin, reason="first")
+    await store.revoke_external_grant(address, revoked_by=admin, grant_id=first.id)
+    second, _ = await store.add_external_grant(address, granted_by=admin, reason="second")
+    with pytest.raises(user_store.ExternalGrantChanged):
+        await store.revoke_external_grant(address, revoked_by=admin, grant_id=first.id)
+    assert [g.id for g in await store.list_active_external_grants() if g.email == address] == [second.id]
+    revoked = await store.revoke_external_grant(address, revoked_by=admin, grant_id=second.id)
+    assert revoked.id == second.id and revoked.status() == "revoked"

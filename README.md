@@ -87,8 +87,9 @@ A previously issued key remains usable if its owner is later added to the
 override, regardless of which provider created that key.
 
 Admins can also manage external access without a redeploy: the **External
-access** section of `/admin/users` (API: `/v1/admin/external-access`) adds an
-address with a required reason and an optional expiry date, and revokes it.
+access** section of `/admin/users` (API: `/v1/admin/external-access`, admin
+browser sessions only; API keys get 403) adds an address with a required reason
+and an optional expiry date (at most 5 years ahead), and revokes it.
 Every grant and revocation records the acting admin and is kept as history.
 Grants need `USER_STORE_BACKEND=mysql` (table `external_access_grants`) and
 follow the same rules as `ADDITIONAL_ALLOWED_EMAILS`: Google (or dev) sign-in
@@ -99,9 +100,11 @@ the environment variable remains supported as a bootstrap/fallback (it can't be
 edited from the UI). A revocation or expiry also ends the address's existing
 sessions and API keys: immediately in the server process that made the change,
 and within 30 seconds in any other (each process caches the active grants for
-up to 30 seconds). If the user store can't be read, grants are not honored
-(fail closed, with a warning logged) while `ADDITIONAL_ALLOWED_EMAILS` and
-normal domain users are unaffected.
+up to 30 seconds). Only sign-ins and requests whose access depends on a grant
+read them; the read has a deadline (`EXTERNAL_GRANTS_REFRESH_TIMEOUT_SECONDS`,
+default 2) and is retried 5 seconds after a failure. If the user store can't be
+read in time, grants are not honored (fail closed, with a warning logged) while
+`ADDITIONAL_ALLOWED_EMAILS` and normal domain users are unaffected.
 
 ## Third-Party API Keys (used by ACGC)
 

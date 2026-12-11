@@ -39,6 +39,7 @@ from src.pipeline.user_store import (
     DEFAULT_PAGE_LIMIT,
     MAX_PAGE_LIMIT,
     ExternalAccessGrant,
+    ExternalGrantChanged,
     ExternalGrantNotFound,
     LastActiveAdmin,
     RoleChange,
@@ -73,9 +74,21 @@ ALREADY_ADMITTED_DETAIL = (
     "This address is already admitted by ALLOWED_EMAIL_DOMAINS / ALLOWED_EMAILS; no grant is needed."
 )
 PAST_EXPIRY_DETAIL = "The expiry date must be today or later."
+GRANT_MAX_DAYS = 5 * 365
+FAR_EXPIRY_DETAIL = f"The expiry date must be within {GRANT_MAX_DAYS} days (about 5 years)."
+GRANT_CHANGED_DETAIL = (
+    "This grant was already revoked and replaced by a newer one. Reload the list and try again."
+)
+SESSION_REQUIRED_DETAIL = (
+    "External access is managed from a browser session on /admin/users; API keys can't use it."
+)
 # ASCII only: an address here must match the one Google reports exactly, and
-# ASCII has no Unicode-normalization variants.
-_GRANT_EMAIL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$")
+# ASCII has no Unicode-normalization variants. Local part: dot-separated atoms
+# (no leading, trailing or doubled dot), at most 64 characters. Domain: two or
+# more labels of letters, digits and inner hyphens, each at most 63 characters.
+_ATOM = r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+"
+_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+_GRANT_EMAIL_RE = re.compile(rf"^(?=.{{1,64}}@){_ATOM}(?:\.{_ATOM})*@{_LABEL}(?:\.{_LABEL})+$")
 
 
 class AdminUser(BaseModel):
@@ -156,6 +169,12 @@ class ExternalGrantRequest(BaseModel):
     expires_on: Optional[date] = None
 
 
+class ExternalGrantRevokeRequest(BaseModel):
+    # The grant the admin saw; refused (409) if it's no longer the address's
+    # current grant, so a stale confirmation can't revoke its replacement.
+    grant_id: int
+
+
 class ExternalGrantResponse(BaseModel):
     grant: ExternalGrantInfo
     created: bool = Field(description="False when an active grant already existed (returned unchanged).")
@@ -181,6 +200,24 @@ async def require_admin_write(
     API key (Authorization: Bearer) isn't sent ambiently, so it's exempt."""
     if current_user.auth_method != "api_key":
         require_same_origin_json(request)
+    return current_user
+
+
+async def require_admin_session(
+    current_user: AuthenticatedUser = Depends(require_admin_role),
+) -> AuthenticatedUser:
+    """require_admin_role from a browser session: API keys are refused."""
+    if current_user.auth_method == "api_key":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=SESSION_REQUIRED_DETAIL)
+    return current_user
+
+
+async def require_admin_session_write(
+    current_user: AuthenticatedUser = Depends(require_admin_write),
+) -> AuthenticatedUser:
+    """require_admin_write (admin role, same-origin JSON) from a browser session."""
+    if current_user.auth_method == "api_key":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=SESSION_REQUIRED_DETAIL)
     return current_user
 
 
@@ -405,7 +442,7 @@ def _grant_email(email: str) -> str:
 async def list_external_grants(
     limit: int = Query(default=DEFAULT_PAGE_LIMIT, ge=1, le=MAX_PAGE_LIMIT),
     cursor: Optional[str] = Query(default=None),
-    current_user: AuthenticatedUser = Depends(require_admin_role),
+    current_user: AuthenticatedUser = Depends(require_admin_session),
 ) -> ExternalGrantPage:
     """Every external access grant (active, expired and revoked), newest
     first, plus the ADDITIONAL_ALLOWED_EMAILS addresses. Without the MySQL
@@ -428,7 +465,7 @@ async def list_external_grants(
 @router.post("/external-access", response_model=ExternalGrantResponse)
 async def add_external_grant(
     payload: ExternalGrantRequest,
-    current_user: AuthenticatedUser = Depends(require_admin_write),
+    current_user: AuthenticatedUser = Depends(require_admin_session_write),
 ) -> ExternalGrantResponse:
     """Let one address outside the allowlists sign in with Google.
     Idempotent: an active grant for the address is returned unchanged."""
@@ -442,8 +479,11 @@ async def add_external_grant(
         raise HTTPException(status_code=422, detail="Give a reason for the grant.")
     expires_at = None
     if payload.expires_on is not None:
-        if payload.expires_on < datetime.now(timezone.utc).date():
+        today = datetime.now(timezone.utc).date()
+        if payload.expires_on < today:
             raise HTTPException(status_code=422, detail=PAST_EXPIRY_DETAIL)
+        if payload.expires_on > today + timedelta(days=GRANT_MAX_DAYS):
+            raise HTTPException(status_code=422, detail=FAR_EXPIRY_DETAIL)
         expires_at = datetime.combine(payload.expires_on + timedelta(days=1), time.min, tzinfo=timezone.utc)
     actor = normalize_actor(current_user.email)
     store = _store()
@@ -462,9 +502,11 @@ async def add_external_grant(
 @router.post("/external-access/{email:path}/revoke", response_model=ExternalGrantResponse)
 async def revoke_external_grant(
     email: str,
-    current_user: AuthenticatedUser = Depends(require_admin_write),
+    payload: ExternalGrantRevokeRequest,
+    current_user: AuthenticatedUser = Depends(require_admin_session_write),
 ) -> ExternalGrantResponse:
-    """Revoke an address's grant. The row is kept (revoked_at/revoked_by).
+    """Revoke an address's grant `grant_id` (409 if that's no longer its
+    current grant). The row is kept (revoked_at/revoked_by).
     Sessions and API keys of the address stop working on their next request
     in this process, and within EXTERNAL_GRANTS_TTL_SECONDS in any other."""
     if not mysql_user_store_enabled():
@@ -473,9 +515,11 @@ async def revoke_external_grant(
     actor = normalize_actor(current_user.email)
     store = _store()
     try:
-        grant = await store.revoke_external_grant(target, revoked_by=actor)
+        grant = await store.revoke_external_grant(target, revoked_by=actor, grant_id=payload.grant_id)
     except (ExternalGrantNotFound, ValueError):
         raise HTTPException(status_code=404, detail=GRANT_NOT_FOUND_DETAIL) from None
+    except ExternalGrantChanged:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=GRANT_CHANGED_DETAIL) from None
     except UserStoreUnavailable as exc:
         raise _store_unavailable(exc) from None
     invalidate_external_grants()

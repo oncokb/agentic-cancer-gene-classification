@@ -567,7 +567,7 @@
         await api(`/v1/admin/external-access/${encodeURIComponent(grant.email)}/revoke`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: "{}",
+          body: JSON.stringify({ grant_id: grant.id }),
         });
         state.saving = false;
         closeConfirm();
@@ -577,6 +577,11 @@
       } catch (error) {
         el.confirmError.textContent = errorMessage(error);
         show(el.confirmError, true);
+        // 409: the grant changed since the list was read; show the current rows.
+        if (error && error.status === 409) {
+          state.saving = false;
+          await load({ reset: true });
+        }
       } finally {
         state.saving = false;
         el.confirmOk.disabled = false;
