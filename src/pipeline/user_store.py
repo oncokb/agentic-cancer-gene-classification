@@ -44,6 +44,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Dict, List, Optional, Protocol, Tuple
 
+import aiomysql
 import pymysql
 
 from src.auth import UserStoreUnavailable, describe_store_error
@@ -75,10 +76,6 @@ _DEADLOCK_ATTEMPTS = 3
 # grant and returns it, keeping the add idempotent.
 _GRANT_ADD_ATTEMPTS = 8
 _GRANT_ADD_RETRY_MAX_SECONDS = 0.05
-# Server-side limit on the active-grants read (MySQL >= 5.7.8 optimizer hint),
-# so a stuck read ends on its own: auth never cancels it client-side (see
-# auth.refresh_external_grants), it only stops waiting for it.
-GRANT_READ_MAX_EXECUTION_MS = 10_000
 
 _CREATE_USERS_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS users (
@@ -189,6 +186,17 @@ _ROLE_CHANGE_COLUMNS = (
 
 _GRANT_COLUMNS = (
     "id, email, granted_by, reason, created_at, expires_at, revoked_at, revoked_by"
+)
+
+# The active-grants read (auth's cache refresh). It runs on its own short-lived
+# connection, never one from the shared pool, so the caller can cancel it at
+# any point (auth.refresh_external_grants does, at
+# EXTERNAL_GRANTS_READ_TIMEOUT_SECONDS) without leaving the pool a closed
+# connection and its waiters stranded. MAX_EXECUTION_TIME (MySQL >= 5.7.8)
+# also stops the statement on the server at the same deadline.
+_ACTIVE_GRANTS_SQL = (
+    "SELECT /*+ MAX_EXECUTION_TIME({max_ms}) */ " + _GRANT_COLUMNS + " FROM external_access_grants "
+    "WHERE unrevoked_email IS NOT NULL AND (expires_at IS NULL OR expires_at > %s) ORDER BY id"
 )
 
 _INSERT_ROLE_CHANGE_SQL = (
@@ -1442,17 +1450,26 @@ class UserStoreMixin:
     async def list_active_external_grants(
         self, at: Optional[datetime] = None,
     ) -> List[ExternalAccessGrant]:
-        """Grants neither revoked nor expired at `at` (default: now)."""
+        """Grants neither revoked nor expired at `at` (default: now).
+
+        Uses a dedicated connection (see _ACTIVE_GRANTS_SQL), closed on every
+        exit; cancelling this coroutine is safe and never touches the pool."""
+        from src.config import settings
+        from src.pipeline.run_store import _mysql_connection_kwargs  # run_store imports this module
+
         now = _to_db(at or utc_now())
+        limit = settings.external_grants_read_timeout_seconds
+        sql = _ACTIVE_GRANTS_SQL.format(max_ms=max(1, int(limit * 1000)))
         async with _store_errors("list_active_external_grants"):
-            async with self._pool.acquire() as conn:
+            conn = await aiomysql.connect(
+                **_mysql_connection_kwargs(), autocommit=True, connect_timeout=limit,
+            )
+            try:
                 async with conn.cursor() as cur:
-                    await cur.execute(
-                        f"SELECT /*+ MAX_EXECUTION_TIME({int(GRANT_READ_MAX_EXECUTION_MS)}) */ "
-                        f"{_GRANT_COLUMNS} FROM external_access_grants "
-                        "WHERE unrevoked_email IS NOT NULL AND (expires_at IS NULL OR expires_at > %s) "
-                        "ORDER BY id",
-                        (now,),
-                    )
+                    await cur.execute(sql, (now,))
                     rows = await cur.fetchall()
+            finally:
+                # close(), not ensure_closed(): no QUIT round trip that a
+                # stalled socket could hang on.
+                conn.close()
         return [_grant_from_row(row) for row in rows]

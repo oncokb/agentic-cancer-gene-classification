@@ -332,6 +332,9 @@ class Settings(BaseSettings):
     # Deadline for reading admin-managed external access grants; on timeout
     # DB grants are not honored (ADDITIONAL_ALLOWED_EMAILS still is).
     external_grants_refresh_timeout_seconds: float = Field(default=2.0, gt=0, le=30)
+    # Hard limit on the grants read itself (connect + query, client and
+    # server side); past it the read is cancelled and retried after a backoff.
+    external_grants_read_timeout_seconds: float = Field(default=10.0, gt=0, le=120)
     google_client_id: str = ""
     google_client_secret: str = ""
     google_redirect_uri: str = ""  # If left empty, computed from request or public_app_base_url

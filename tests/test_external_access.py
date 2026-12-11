@@ -559,11 +559,13 @@ def _guest_token(email: str = GUEST) -> str:
 def test_domain_and_malformed_sessions_never_wait_on_a_slow_refresh(store, monkeypatch):
     monkeypatch.setattr(settings, "external_grants_refresh_timeout_seconds", 5.0)
     grant(store)
-    calls = _slow_failing_read(store, delay=4.0)
+    read = _StalledRead(store)
+    calls = read.calls
 
     async def scenario():
+        read.bind()
         slow = asyncio.create_task(auth_module._verify_session(_guest_token()))
-        await asyncio.sleep(0.05)
+        await asyncio.wait_for(read.started.wait(), timeout=2)
         assert len(calls) == 1 and not slow.done()  # the grants read is in flight
         started = time.monotonic()
         domain_user = await auth_module._verify_session(_guest_token(VIEWER))
@@ -594,7 +596,7 @@ def test_warm_cache_expiring_during_an_outage_refuses_db_grants_only(store, monk
 
     store.list_active_external_grants = outage  # only the grants read fails
     clock[0] += auth_module.EXTERNAL_GRANTS_TTL_SECONDS
-    asyncio.run(auth_module.refresh_external_grants_for(GUEST))
+    asyncio.run(auth_module.refresh_external_grants_for(GUEST, "google"))
     assert not is_email_allowed(GUEST, provider="google")[0]
     assert is_email_allowed(ENV_GUEST, provider="google")[0]
     assert is_email_allowed(VIEWER, provider="google")[0]
@@ -641,104 +643,255 @@ def test_sso_sign_in_outside_the_domains_never_waits_for_grants(store, monkeypat
     assert calls == []
 
 
-class _OneSlotPool:
-    """A one-connection pool for the fake store: waiters queue on it like
-    on aiomysql's pool."""
+class _StalledRead:
+    """A fake grants read that announces it started (it now "owns its
+    connection") and then never receives data: it waits on an event nobody
+    sets, recording whether it was cancelled. Optionally answers later calls."""
 
-    def __init__(self):
-        self._lock = asyncio.Lock()
-        self.cancelled_reads = 0
+    def __init__(self, store: FakeUserStore, *, then=None):
+        self.calls = []
+        self.cancelled = 0
+        self.then = then
+        self.started = None
+        store.list_active_external_grants = self.read
 
-    def acquire(self):
-        return self._lock
+    def bind(self):
+        """Create the events on the running loop (call inside it)."""
+        self.started = asyncio.Event()
+
+    async def read(self, at=None):
+        self.calls.append(1)
+        if self.then is not None and len(self.calls) > 1:
+            return await self.then(at)
+        self.started.set()
+        try:
+            await asyncio.Event().wait()  # no data ever arrives
+        except asyncio.CancelledError:
+            self.cancelled += 1
+            raise
 
 
-@pytest.mark.parametrize("backend", ["fake", "mysql"])
-def test_waiter_timeout_never_cancels_the_read_or_strands_the_pool(backend, store, monkeypatch):
-    """The grants read holds the only pooled connection past the waiters'
-    deadline. Waiters return fail-closed within the deadline; the read is not
-    cancelled; a queued unrelated acquisition proceeds once the read ends;
-    and the pool still has its connection."""
-    monkeypatch.setattr(settings, "external_grants_refresh_timeout_seconds", 0.3)
-    read_seconds = 1.0
+def test_stalled_read_leaves_waiters_bounded_and_shutdown_completes(store, monkeypatch):
+    """Waiters give up at the refresh deadline and refuse the grant; app
+    shutdown cancels the stalled read and returns promptly."""
+    monkeypatch.setattr(settings, "external_grants_refresh_timeout_seconds", 0.2)
+    monkeypatch.setattr(settings, "external_grants_read_timeout_seconds", 60.0)
+    grant(store)
+    read = _StalledRead(store)
 
     async def scenario():
-        if backend == "mysql":
-            run_store = await _one_slot_mysql_store(monkeypatch)
-            pool = run_store._pool
-            monkeypatch.setattr(auth_module, "_mysql_user_store", run_store)
-            await run_store.add_external_grant(GUEST, granted_by=ADMIN, reason="pool test")
-            real_read = run_store.list_active_external_grants
-        else:
-            run_store, pool = store, _OneSlotPool()
-            await store.add_external_grant(GUEST, granted_by=ADMIN, reason="pool test")
-            real_read = store.list_active_external_grants
-        outcome = {"cancelled": False, "finished": False}
+        read.bind()
+        loop = asyncio.get_running_loop()
+        waiter = asyncio.create_task(auth_module.refresh_external_grants_for(GUEST, "google"))
+        await asyncio.wait_for(read.started.wait(), timeout=2)
+        started = time.monotonic()
+        await asyncio.wait_for(waiter, timeout=2)
+        assert time.monotonic() - started < 0.5
+        assert not is_email_allowed(GUEST, provider="google")[0]  # fail closed
+        task = auth_module._external_grants_tasks[loop][0]
+        assert not task.done()  # the read is still stuck
+        # A request still waiting when shutdown starts fails closed, quietly.
+        monkeypatch.setattr(settings, "external_grants_refresh_timeout_seconds", 30.0)
+        monkeypatch.setattr(auth_module, "_external_grants_next_attempt", 0.0)  # past the backoff
+        late = asyncio.create_task(auth_module.refresh_external_grants())
+        await asyncio.sleep(0)  # one scheduling step: refresh has no await before it waits on the read
+        assert not late.done()
+        started = time.monotonic()
+        await asyncio.wait_for(auth_module.shutdown_external_grants(), timeout=2)
+        assert time.monotonic() - started < 1.0
+        assert task.done() and read.cancelled == 1
+        assert loop not in auth_module._external_grants_tasks
+        await asyncio.wait_for(late, timeout=1)  # returned, didn't raise CancelledError
+        assert not is_email_allowed(GUEST, provider="google")[0]
 
-        async def slow_read(at=None):
-            try:
-                async with pool.acquire() as conn:
-                    if backend == "mysql":
-                        async with conn.cursor() as cur:
-                            await cur.execute("SELECT SLEEP(%s)", (read_seconds,))
-                            await cur.fetchall()
-                    else:
-                        await asyncio.sleep(read_seconds)
-            except asyncio.CancelledError:
-                outcome["cancelled"] = True
-                raise
-            outcome["finished"] = True
-            return await real_read(at)
-
-        run_store.list_active_external_grants = slow_read
-        try:
-            waiter = asyncio.create_task(auth_module.refresh_external_grants_for(GUEST, "google"))
-            await asyncio.sleep(0.05)  # the read now holds the only connection
-
-            async def unrelated():
-                async with pool.acquire() as conn:
-                    if backend == "mysql":
-                        async with conn.cursor() as cur:
-                            await cur.execute("SELECT 1")
-                            return (await cur.fetchone())[0]
-                    return 1
-
-            queued = asyncio.create_task(unrelated())
-            started = time.monotonic()
-            await waiter
-            waited = time.monotonic() - started
-            assert waited < 0.3 + 0.2
-            assert not is_email_allowed(GUEST, provider="google")[0]  # fail closed meanwhile
-            assert await asyncio.wait_for(queued, timeout=read_seconds + 3) == 1
-            await asyncio.wait_for(asyncio.shield(auth_module._external_grants_task), timeout=3)
-            assert outcome == {"cancelled": False, "finished": True}
-            # The finished read still installs the grants (same generation).
-            assert is_email_allowed(GUEST, provider="google")[0]
-            if backend == "mysql":
-                assert pool.size == 1 and pool.freesize == 1
-        finally:
-            if backend == "mysql":
-                async with pool.acquire() as conn:
-                    async with conn.cursor() as cur:
-                        await cur.execute("DELETE FROM external_access_grants WHERE email = %s", (GUEST,))
-                await run_store.close()
+        # Cancelling a waiter itself still propagates.
+        monkeypatch.setattr(auth_module, "_external_grants_next_attempt", 0.0)
+        read.started.clear()
+        waiting = asyncio.create_task(auth_module.refresh_external_grants())
+        await asyncio.wait_for(read.started.wait(), timeout=2)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        await auth_module.shutdown_external_grants()
 
     asyncio.run(scenario())
 
 
-async def _one_slot_mysql_store(monkeypatch):
+def test_hard_deadline_frees_the_single_flight_slot(store, monkeypatch):
+    """A stalled read is cancelled at EXTERNAL_GRANTS_READ_TIMEOUT_SECONDS;
+    after the backoff a new read runs and the grant is honored again."""
+    monkeypatch.setattr(settings, "external_grants_refresh_timeout_seconds", 0.1)
+    monkeypatch.setattr(settings, "external_grants_read_timeout_seconds", 0.3)
+    clock = [1000.0]
+    monkeypatch.setattr(auth_module, "_monotonic", lambda: clock[0])
+    grant(store)
+    read = _StalledRead(store, then=store.list_active_external_grants)
+
+    async def scenario():
+        read.bind()
+        loop = asyncio.get_running_loop()
+        await auth_module.refresh_external_grants_for(GUEST, "google")
+        assert not is_email_allowed(GUEST, provider="google")[0]
+        task = auth_module._external_grants_tasks[loop][0]
+        await asyncio.wait_for(asyncio.shield(task), timeout=2)  # ends at the hard deadline
+        assert read.cancelled == 1 and not task.cancelled()
+        # Still backing off: no new read yet.
+        await auth_module.refresh_external_grants_for(GUEST, "google")
+        assert len(read.calls) == 1
+        clock[0] += auth_module.EXTERNAL_GRANTS_RETRY_SECONDS
+        await auth_module.refresh_external_grants_for(GUEST, "google")
+        assert len(read.calls) == 2
+        assert is_email_allowed(GUEST, provider="google")[0]
+
+    asyncio.run(scenario())
+
+
+def test_single_flight_is_per_event_loop(store, monkeypatch):
+    """A read in flight on one loop is neither replaced nor awaited by
+    another loop, which runs its own."""
+    import threading
+
+    monkeypatch.setattr(settings, "external_grants_refresh_timeout_seconds", 0.1)
+    monkeypatch.setattr(settings, "external_grants_read_timeout_seconds", 60.0)
+    clock = [1000.0]
+    monkeypatch.setattr(auth_module, "_monotonic", lambda: clock[0])
+    grant(store)
+    calls = []
+
+    async def stalled(at=None):
+        calls.append(asyncio.get_running_loop())
+        await asyncio.Event().wait()
+
+    store.list_active_external_grants = stalled
+    other = asyncio.new_event_loop()
+    thread = threading.Thread(target=other.run_forever, daemon=True)
+    thread.start()
+    try:
+        asyncio.run_coroutine_threadsafe(
+            auth_module.refresh_external_grants_for(GUEST, "google"), other,
+        ).result(timeout=2)
+        other_task = auth_module._external_grants_tasks[other][0]
+        assert not other_task.done()
+        clock[0] += auth_module.EXTERNAL_GRANTS_RETRY_SECONDS
+
+        async def here():
+            loop = asyncio.get_running_loop()
+            await auth_module.refresh_external_grants_for(GUEST, "google")
+            assert auth_module._external_grants_tasks[loop][0] is not other_task
+            assert auth_module._external_grants_tasks[other][0] is other_task and not other_task.done()
+            await auth_module.shutdown_external_grants()
+
+        asyncio.run(here())
+        assert len(calls) == 2 and calls[0] is other and calls[1] is not other
+    finally:
+        asyncio.run_coroutine_threadsafe(auth_module.shutdown_external_grants(), other).result(timeout=2)
+        other.call_soon_threadsafe(other.stop)
+        thread.join(timeout=2)
+        other.close()
+
+
+def test_failed_read_task_exception_is_retrieved(caplog):
+    async def scenario():
+        async def boom():
+            raise RuntimeError("unexpected")
+
+        task = asyncio.get_running_loop().create_task(boom())
+        task.add_done_callback(auth_module._retrieve_task_exception)
+        await asyncio.wait([task])
+        await asyncio.sleep(0)  # let the done-callback run
+
+    with caplog.at_level(logging.WARNING, logger="src.auth"):
+        asyncio.run(scenario())
+    assert "External access grants read failed: RuntimeError" in caplog.text
+
+
+def test_stalled_mysql_read_never_touches_the_shared_pool(store, monkeypatch):
+    """Real MySQL: the grants read runs on its own connection. With a
+    one-connection shared pool and a read that never answers (SELECT SLEEP
+    without the time-limit hint), an unrelated pool acquisition proceeds
+    immediately; waiters fail closed in time; the hard deadline cancels the
+    read and frees the slot; shutdown with a stalled read completes; the pool
+    still has its connection; and the real query then reads the grant."""
+    import aiomysql
+
+    from src.pipeline import user_store as user_store_module
     from src.pipeline.run_store import RunStore
     from tests.test_user_store_contract import _mysql_unavailable
 
     monkeypatch.setattr(settings, "mysql_pool_minsize", 1)
     monkeypatch.setattr(settings, "mysql_pool_maxsize", 1)
-    try:
-        run_store = await RunStore.create()
-    except Exception as exc:
-        if not _mysql_unavailable(exc):
-            raise
-        pytest.skip(f"MySQL not reachable: {exc}")
-    async with run_store._pool.acquire() as conn:
-        async with conn.cursor() as cur:
-            await cur.execute("DELETE FROM external_access_grants WHERE email = %s", (GUEST,))
-    return run_store
+    monkeypatch.setattr(settings, "external_grants_refresh_timeout_seconds", 0.2)
+    monkeypatch.setattr(settings, "external_grants_read_timeout_seconds", 1.0)
+    clock = [1000.0]
+    monkeypatch.setattr(auth_module, "_monotonic", lambda: clock[0])
+    real_sql = user_store_module._ACTIVE_GRANTS_SQL
+    monkeypatch.setattr(user_store_module, "_ACTIVE_GRANTS_SQL", "SELECT SLEEP(30), %s /* {max_ms} */")
+    connected = []
+    real_connect = aiomysql.connect
+
+    async def watched_connect(*args, **kwargs):
+        conn = await real_connect(*args, **kwargs)
+        connected[-1].set()
+        return conn
+
+    monkeypatch.setattr(aiomysql, "connect", watched_connect)
+
+    async def scenario():
+        try:
+            run_store = await RunStore.create()
+        except Exception as exc:
+            if not _mysql_unavailable(exc):
+                raise
+            pytest.skip(f"MySQL not reachable: {exc}")
+        pool = run_store._pool
+        monkeypatch.setattr(auth_module, "_mysql_user_store", run_store)
+        loop = asyncio.get_running_loop()
+        try:
+            async with pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute("DELETE FROM external_access_grants WHERE email = %s", (GUEST,))
+            await run_store.add_external_grant(GUEST, granted_by=ADMIN, reason="dedicated connection")
+
+            connected.append(asyncio.Event())
+            waiter = asyncio.create_task(auth_module.refresh_external_grants_for(GUEST, "google"))
+            await asyncio.wait_for(connected[-1].wait(), timeout=5)  # the read owns its connection
+            task = auth_module._external_grants_tasks[loop][0]
+
+            started = time.monotonic()
+            async with pool.acquire() as conn:  # the only pooled connection is free
+                async with conn.cursor() as cur:
+                    await cur.execute("SELECT 1")
+                    assert (await cur.fetchone())[0] == 1
+            assert time.monotonic() - started < 0.5
+            assert not task.done()
+
+            await asyncio.wait_for(waiter, timeout=2)
+            assert not is_email_allowed(GUEST, provider="google")[0]  # fail closed
+            await asyncio.wait_for(asyncio.shield(task), timeout=5)  # hard deadline
+            assert pool.size == 1 and pool.freesize == 1
+
+            # Shutdown with a read stalled on its own connection.
+            clock[0] += auth_module.EXTERNAL_GRANTS_RETRY_SECONDS
+            connected.append(asyncio.Event())
+            waiter = asyncio.create_task(auth_module.refresh_external_grants_for(GUEST, "google"))
+            await asyncio.wait_for(connected[-1].wait(), timeout=5)
+            started = time.monotonic()
+            await asyncio.wait_for(auth_module.shutdown_external_grants(), timeout=3)
+            assert time.monotonic() - started < 2.0
+            await asyncio.wait_for(waiter, timeout=2)
+            assert pool.size == 1 and pool.freesize == 1
+
+            # The real query (with its MAX_EXECUTION_TIME hint) reads the grant.
+            user_store_module._ACTIVE_GRANTS_SQL = real_sql
+            clock[0] += auth_module.EXTERNAL_GRANTS_RETRY_SECONDS
+            connected.append(asyncio.Event())
+            await auth_module.refresh_external_grants_for(GUEST, "google")
+            assert is_email_allowed(GUEST, provider="google")[0]
+        finally:
+            user_store_module._ACTIVE_GRANTS_SQL = real_sql
+            async with pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute("DELETE FROM external_access_grants WHERE email = %s", (GUEST,))
+            await asyncio.wait_for(run_store.close(), timeout=5)
+
+    asyncio.run(scenario())

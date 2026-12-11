@@ -186,8 +186,10 @@ def _reset_external_grants():
     from src import auth
 
     auth.invalidate_external_grants()
+    auth._external_grants_tasks.clear()
     yield
     auth.invalidate_external_grants()
+    auth._external_grants_tasks.clear()
 
 
 @pytest.fixture(params=["redis", "mysql"])

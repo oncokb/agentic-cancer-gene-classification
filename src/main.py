@@ -75,6 +75,7 @@ from src.auth import (
     require_auth,
     session_store_unavailable,
     set_session_cookie,
+    shutdown_external_grants,
     validate_redirect_to,
     verify_oauth_state,
 )
@@ -229,6 +230,8 @@ async def lifespan(app: FastAPI):
     )
     yield
     await _cancel_openevidence_sidecar_lookups()
+    # Before the store closes: a grants read in flight must not hold it open.
+    await shutdown_external_grants()
     configure_mysql_user_store(None)
     await app.state.run_store.close()
     try:

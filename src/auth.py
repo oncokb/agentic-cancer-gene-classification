@@ -16,6 +16,7 @@ import logging
 import secrets
 import time
 import uuid
+import weakref
 import xml.etree.ElementTree as ET
 import zlib
 from datetime import datetime, timezone
@@ -681,10 +682,11 @@ _external_grants_next_attempt: float = 0.0
 # Bumped by invalidate_external_grants so a read that started before an
 # admin change can't install what it read.
 _external_grants_generation = 0
-# The one in-flight read (see refresh_external_grants) and the generation it
-# was started for.
-_external_grants_task: Optional["asyncio.Task[None]"] = None
-_external_grants_task_generation = -1
+# The in-flight read per event loop (single flight per loop), with the
+# generation it was started for. Weak keys: a closed loop drops out.
+_external_grants_tasks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Tuple[asyncio.Task[None], int]]" = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def invalidate_external_grants() -> None:
@@ -713,36 +715,49 @@ def _external_grants_backoff(reason: str, generation: int) -> None:
 
 
 async def _read_external_grants(generation: int) -> None:
-    """The background read: runs to completion (never cancelled by a waiter,
-    so its pooled connection is released normally), then installs what it
-    read if no admin change happened meanwhile. Never raises."""
+    """The background read, cut off at EXTERNAL_GRANTS_READ_TIMEOUT_SECONDS.
+    The store reads over a dedicated connection, so cancelling it (at that
+    deadline, or at shutdown) never touches the shared pool. Installs what it
+    read unless an admin change happened meanwhile or a newer read already
+    installed. Never raises except CancelledError."""
     global _external_grants, _external_grants_loaded_at, _external_grants_next_attempt
     started = _monotonic()
+    timeout = settings.external_grants_read_timeout_seconds
     try:
-        grants = await _mysql_store().list_active_external_grants()
+        grants = await asyncio.wait_for(_mysql_store().list_active_external_grants(), timeout=timeout)
+        loaded = {g.email: g.expires_at for g in grants}
+    except asyncio.TimeoutError:
+        _external_grants_backoff(f"the read took longer than {timeout}s and was cancelled", generation)
+        return
     except Exception as exc:
         _external_grants_backoff(describe_store_error(exc), generation)
         return
     if generation != _external_grants_generation:
         return  # an admin change landed while reading; the next call reloads
-    _external_grants = {g.email: g.expires_at for g in grants}
+    if _external_grants_loaded_at is not None and _external_grants_loaded_at > started:
+        return  # a read that started later (on another loop) already installed
+    _external_grants = loaded
     _external_grants_loaded_at = started
     _external_grants_next_attempt = 0.0
+
+
+def _retrieve_task_exception(task: "asyncio.Task[None]") -> None:
+    """Done-callback: consume any exception so none goes unretrieved."""
+    if not task.cancelled() and task.exception() is not None:
+        logger.warning("External access grants read failed: %s", describe_store_error(task.exception()))
 
 
 async def refresh_external_grants() -> None:
     """Reload the active DB grants when this process's copy is older than
     EXTERNAL_GRANTS_TTL_SECONDS. Never raises.
 
-    At most one read runs at a time, as a background task shared by every
-    caller. Callers wait for it at most EXTERNAL_GRANTS_REFRESH_TIMEOUT_SECONDS
-    and then go on without DB grants (fail closed; ADDITIONAL_ALLOWED_EMAILS
-    still applies), but the read itself is never cancelled: cancelling a
-    query mid-read would close its connection and could strand tasks waiting
-    on the shared MySQL pool. The query has its own server-side time limit.
-    After a failure or a waiter timeout no new read starts for
-    EXTERNAL_GRANTS_RETRY_SECONDS."""
-    global _external_grants_task, _external_grants_task_generation
+    At most one read per event loop runs at a time, as a background task
+    shared by every caller on that loop. Callers wait for it at most
+    EXTERNAL_GRANTS_REFRESH_TIMEOUT_SECONDS and then go on without DB grants
+    (fail closed; ADDITIONAL_ALLOWED_EMAILS still applies). The read itself is
+    cut off at EXTERNAL_GRANTS_READ_TIMEOUT_SECONDS, so the single-flight slot
+    always frees up. After a failure or a waiter timeout no new read starts
+    for EXTERNAL_GRANTS_RETRY_SECONDS."""
     if not mysql_user_store_enabled():
         if _external_grants_loaded_at is not None:
             invalidate_external_grants()
@@ -753,14 +768,16 @@ async def refresh_external_grants() -> None:
         now = _monotonic()
         if _external_grants_fresh(now) or now < _external_grants_next_attempt:
             return
-        task = _external_grants_task
-        if task is None or task.done() or task.get_loop() is not loop:
+        entry = _external_grants_tasks.get(loop)
+        if entry is None or entry[0].done():
             # A finished read either installed fresh grants or set the
             # backoff (both return above), or was for an older generation.
-            _external_grants_task_generation = _external_grants_generation
-            task = loop.create_task(_read_external_grants(_external_grants_generation))
-            _external_grants_task = task
-        task_generation = _external_grants_task_generation
+            generation = _external_grants_generation
+            task = loop.create_task(_read_external_grants(generation))
+            task.add_done_callback(_retrieve_task_exception)
+            entry = (task, generation)
+            _external_grants_tasks[loop] = entry
+        task, task_generation = entry
         remaining = deadline - loop.time()
         try:
             if remaining <= 0:
@@ -773,6 +790,28 @@ async def refresh_external_grants() -> None:
                 task_generation,
             )
             return
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if task.cancelled() and not (current is not None and current.cancelling()):
+                return  # the read was cancelled (shutdown): go on without DB grants
+            raise  # this waiter itself was cancelled
+        if task.cancelled():
+            return  # shutting down
+
+
+async def shutdown_external_grants(timeout: float = 5.0) -> None:
+    """Cancel this loop's in-flight grants read and wait (bounded) for it to
+    finish, so app shutdown never waits on a stalled read. Safe because the
+    read uses its own connection."""
+    entry = _external_grants_tasks.pop(asyncio.get_running_loop(), None)
+    if entry is None or entry[0].done():
+        return
+    task = entry[0]
+    task.cancel()
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+    except (asyncio.CancelledError, asyncio.TimeoutError):
+        pass
 
 
 def grants_may_decide(email: str, provider: Optional[str] = None) -> bool:

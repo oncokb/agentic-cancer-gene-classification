@@ -102,10 +102,12 @@ sessions and API keys: immediately in the server process that made the change,
 and within 30 seconds in any other (each process caches the active grants for
 up to 30 seconds). Only Google, dev and API-key requests whose access depends on
 a grant read them (never domain users or SAML/Keycloak sign-ins). One read runs
-at a time in the background; requests wait for it at most
-`EXTERNAL_GRANTS_REFRESH_TIMEOUT_SECONDS` (default 2), the query itself is
-limited to 10 seconds on the MySQL server, and no new read starts until 5
-seconds after a failure or timeout. Until a read succeeds, grants are not
+at a time per server process, in the background, over its own short-lived MySQL
+connection (never one from the shared pool). Requests wait for it at most
+`EXTERNAL_GRANTS_REFRESH_TIMEOUT_SECONDS` (default 2); the read itself is
+cancelled after `EXTERNAL_GRANTS_READ_TIMEOUT_SECONDS` (default 10, also its
+MySQL `MAX_EXECUTION_TIME`), and app shutdown cancels it. No new read starts
+until 5 seconds after a failure or timeout. Until a read succeeds, grants are not
 honored (fail closed, with a warning logged) while `ADDITIONAL_ALLOWED_EMAILS`
 and normal domain users are unaffected.
 
