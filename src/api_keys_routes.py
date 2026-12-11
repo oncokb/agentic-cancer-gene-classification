@@ -23,7 +23,7 @@ from src.api_keys import (
     generate_api_key,
     hash_api_key,
 )
-from src.auth import AuthenticatedUser, is_email_allowed, require_auth
+from src.auth import AuthenticatedUser, is_email_allowed, refresh_external_grants_for, require_auth
 from src.config import settings
 
 logger = logging.getLogger(__name__)
@@ -98,6 +98,7 @@ async def create_api_key(
             status_code=400,
             detail="API keys require AUTH_ENABLED=true; with auth disabled no key is needed.",
         )
+    await refresh_external_grants_for(current_user.email, current_user.provider)
     allowed, reason = is_email_allowed(current_user.email, provider=current_user.provider)
     if not allowed:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=reason)

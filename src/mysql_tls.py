@@ -202,6 +202,27 @@ async def create_mysql_pool(**kwargs: Any) -> aiomysql.Pool:
     return pool
 
 
+async def connect_mysql(**kwargs: Any) -> aiomysql.Connection:
+    """One standalone connection under the same policy as ``create_mysql_pool``.
+
+    Without ``ssl`` this is exactly ``aiomysql.connect(**kwargs)``. With it,
+    the connection is a ``TLSRequiredConnection`` (opened the way aiomysql's
+    ``connect`` does), so a server that doesn't offer TLS is refused before
+    any authentication data is written, and a connection that ends up
+    unencrypted is closed and refused.
+    """
+    if not kwargs.get("ssl"):
+        return await aiomysql.connect(**kwargs)
+    kwargs.setdefault("loop", asyncio.get_running_loop())
+    conn = TLSRequiredConnection(**kwargs)
+    try:
+        await conn._connect()
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
 async def verify_pool_tls(pool: Any) -> str:
     """Confirm server-side that a pool connection is encrypted; return the cipher.
 

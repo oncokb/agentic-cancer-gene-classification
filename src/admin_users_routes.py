@@ -1,5 +1,6 @@
 """Admin user management (/v1/admin): list users, change roles and statuses,
-read the change log.
+read the change log, and manage external access grants (individual
+addresses outside the allowlists that may sign in with Google).
 
 Admins only (an API key acts with its owner's current role). Changes go
 through UserStore.change_user_access, which writes one role_changes row per
@@ -12,8 +13,9 @@ endpoints answer 409. Every store failure is a 503; nothing fails open.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import asdict
-from datetime import datetime
+from datetime import date, datetime, time, timedelta, timezone
 from typing import List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -25,14 +27,20 @@ from src.auth import (
     UserProfile,
     UserStoreUnavailable,
     describe_store_error,
+    invalidate_external_grants,
+    is_normally_allowed,
     load_user_profile_strict,
     mysql_user_store_enabled,
     require_auth,
 )
+from src.config import settings
 from src.request_origin import require_same_origin_json
 from src.pipeline.user_store import (
     DEFAULT_PAGE_LIMIT,
     MAX_PAGE_LIMIT,
+    ExternalAccessGrant,
+    ExternalGrantChanged,
+    ExternalGrantNotFound,
     LastActiveAdmin,
     RoleChange,
     UserFilters,
@@ -57,6 +65,31 @@ LAST_ADMIN_DETAIL = "This change would leave no active admin. Promote or re-enab
 SELF_DISABLE_DETAIL = "You can't disable your own account. Ask another admin."
 UNAVAILABLE_DETAIL = "The user store is unavailable right now. Please retry shortly."
 USER_NOT_FOUND_DETAIL = "User not found."
+GRANTS_READ_ONLY_DETAIL = (
+    "External access grants require USER_STORE_BACKEND=mysql; use ADDITIONAL_ALLOWED_EMAILS instead."
+)
+GRANT_NOT_FOUND_DETAIL = "No active or expired grant for this address."
+INVALID_GRANT_EMAIL_DETAIL = "Enter a valid email address."
+ALREADY_ADMITTED_DETAIL = (
+    "This address is already admitted by ALLOWED_EMAIL_DOMAINS / ALLOWED_EMAILS; no grant is needed."
+)
+PAST_EXPIRY_DETAIL = "The expiry date must be today or later."
+GRANT_MAX_DAYS = 5 * 365
+FAR_EXPIRY_DETAIL = f"The expiry date must be within {GRANT_MAX_DAYS} days (about 5 years)."
+GRANT_CHANGED_DETAIL = (
+    "This grant is no longer the address's current grant (it was revoked, and may have been "
+    "replaced). Reload the list and try again."
+)
+SESSION_REQUIRED_DETAIL = (
+    "External access is managed from a browser session on /admin/users; API keys can't use it."
+)
+# ASCII only: an address here must match the one Google reports exactly, and
+# ASCII has no Unicode-normalization variants. Local part: dot-separated atoms
+# (no leading, trailing or doubled dot), at most 64 characters. Domain: two or
+# more labels of letters, digits and inner hyphens, each at most 63 characters.
+_ATOM = r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+"
+_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+_GRANT_EMAIL_RE = re.compile(rf"^(?=.{{1,64}}@){_ATOM}(?:\.{_ATOM})*@{_LABEL}(?:\.{_LABEL})+$")
 
 
 class AdminUser(BaseModel):
@@ -111,6 +144,43 @@ class RoleChangePageResponse(BaseModel):
     next_cursor: Optional[str] = Field(description="Opaque cursor for the next page; null at the end.")
 
 
+class ExternalGrantInfo(BaseModel):
+    id: int
+    email: str
+    reason: str
+    granted_by: str
+    created_at: datetime
+    expires_at: Optional[datetime] = None
+    revoked_at: Optional[datetime] = None
+    revoked_by: Optional[str] = None
+    status: Literal["active", "expired", "revoked"]
+
+
+class ExternalGrantPage(BaseModel):
+    grants: List[ExternalGrantInfo] = Field(description="Active, expired and revoked grants, newest first.")
+    next_cursor: Optional[str] = Field(description="Opaque cursor for the next page; null at the end.")
+    env_emails: List[str] = Field(description="Addresses in ADDITIONAL_ALLOWED_EMAILS (not editable here).")
+    writable: bool = Field(description="False unless USER_STORE_BACKEND=mysql: grants can't be managed.")
+
+
+class ExternalGrantRequest(BaseModel):
+    email: str = Field(max_length=255)
+    reason: str = Field(min_length=1, max_length=1000)
+    # Access lasts through the end of this day (UTC); omit for no expiry.
+    expires_on: Optional[date] = None
+
+
+class ExternalGrantRevokeRequest(BaseModel):
+    # The grant the admin saw; refused (409) if it's no longer the address's
+    # current grant, so a stale confirmation can't revoke its replacement.
+    grant_id: int
+
+
+class ExternalGrantResponse(BaseModel):
+    grant: ExternalGrantInfo
+    created: bool = Field(description="False when an active grant already existed (returned unchanged).")
+
+
 async def require_admin_role(current_user: AuthenticatedUser = Depends(require_auth)) -> AuthenticatedUser:
     """The caller's current role must be admin. Unlike require_admin, ACGC dev
     mode doesn't open this up: it changes who may use the app."""
@@ -131,6 +201,24 @@ async def require_admin_write(
     API key (Authorization: Bearer) isn't sent ambiently, so it's exempt."""
     if current_user.auth_method != "api_key":
         require_same_origin_json(request)
+    return current_user
+
+
+async def require_admin_session(
+    current_user: AuthenticatedUser = Depends(require_admin_role),
+) -> AuthenticatedUser:
+    """require_admin_role from a browser session: API keys are refused."""
+    if current_user.auth_method == "api_key":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=SESSION_REQUIRED_DETAIL)
+    return current_user
+
+
+async def require_admin_session_write(
+    current_user: AuthenticatedUser = Depends(require_admin_write),
+) -> AuthenticatedUser:
+    """require_admin_write (admin role, same-origin JSON) from a browser session."""
+    if current_user.auth_method == "api_key":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=SESSION_REQUIRED_DETAIL)
     return current_user
 
 
@@ -329,3 +417,115 @@ async def list_user_role_changes(
 ) -> RoleChangePageResponse:
     """One user's role/status changes, newest first."""
     return await _role_change_page(_target_email(email), limit, cursor)
+
+
+# ---------------------------------------------------------------------------
+# External access grants
+# ---------------------------------------------------------------------------
+
+
+def _grant_info(grant: ExternalAccessGrant) -> ExternalGrantInfo:
+    return ExternalGrantInfo(
+        id=grant.id, email=grant.email, reason=grant.reason, granted_by=grant.granted_by,
+        created_at=grant.created_at, expires_at=grant.expires_at, revoked_at=grant.revoked_at,
+        revoked_by=grant.revoked_by, status=grant.status(),
+    )
+
+
+def _grant_email(email: str) -> str:
+    # Validate before lowercasing: str.lower() maps some non-ASCII characters
+    # to ASCII (the Kelvin sign U+212A becomes "k"), which must be refused,
+    # not normalized into a different address.
+    clean = email.strip()
+    if len(clean) > 255 or not clean.isascii() or not _GRANT_EMAIL_RE.match(clean):
+        raise HTTPException(status_code=422, detail=INVALID_GRANT_EMAIL_DETAIL)
+    return clean.lower()
+
+
+@router.get("/external-access", response_model=ExternalGrantPage)
+async def list_external_grants(
+    limit: int = Query(default=DEFAULT_PAGE_LIMIT, ge=1, le=MAX_PAGE_LIMIT),
+    cursor: Optional[str] = Query(default=None),
+    current_user: AuthenticatedUser = Depends(require_admin_session),
+) -> ExternalGrantPage:
+    """Every external access grant (active, expired and revoked), newest
+    first, plus the ADDITIONAL_ALLOWED_EMAILS addresses. Without the MySQL
+    user store there are no grants and `writable` is false."""
+    env_emails = settings.additional_allowed_emails_list
+    if not mysql_user_store_enabled():
+        return ExternalGrantPage(grants=[], next_cursor=None, env_emails=env_emails, writable=False)
+    try:
+        page = await _store().list_external_grants(limit=limit, cursor=cursor)
+    except UserStoreUnavailable as exc:
+        raise _store_unavailable(exc) from None
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid cursor.") from None
+    return ExternalGrantPage(
+        grants=[_grant_info(g) for g in page.grants], next_cursor=page.next_cursor,
+        env_emails=env_emails, writable=True,
+    )
+
+
+@router.post("/external-access", response_model=ExternalGrantResponse)
+async def add_external_grant(
+    payload: ExternalGrantRequest,
+    current_user: AuthenticatedUser = Depends(require_admin_session_write),
+) -> ExternalGrantResponse:
+    """Let one address outside the allowlists sign in with Google.
+    Idempotent: an active grant for the address is returned unchanged."""
+    if not mysql_user_store_enabled():
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=GRANTS_READ_ONLY_DETAIL)
+    email = _grant_email(payload.email)
+    if is_normally_allowed(email):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=ALREADY_ADMITTED_DETAIL)
+    reason = payload.reason.strip()
+    if not reason:
+        raise HTTPException(status_code=422, detail="Give a reason for the grant.")
+    expires_at = None
+    if payload.expires_on is not None:
+        today = datetime.now(timezone.utc).date()
+        if payload.expires_on < today:
+            raise HTTPException(status_code=422, detail=PAST_EXPIRY_DETAIL)
+        if payload.expires_on > today + timedelta(days=GRANT_MAX_DAYS):
+            raise HTTPException(status_code=422, detail=FAR_EXPIRY_DETAIL)
+        expires_at = datetime.combine(payload.expires_on + timedelta(days=1), time.min, tzinfo=timezone.utc)
+    actor = normalize_actor(current_user.email)
+    store = _store()
+    try:
+        grant, created = await store.add_external_grant(
+            email, granted_by=actor, reason=reason, expires_at=expires_at,
+        )
+    except UserStoreUnavailable as exc:
+        raise _store_unavailable(exc) from None
+    invalidate_external_grants()
+    if created:
+        logger.info("Admin %s granted external access to %s (expires %s)", actor, email, expires_at)
+    return ExternalGrantResponse(grant=_grant_info(grant), created=created)
+
+
+@router.post("/external-access/{email:path}/revoke", response_model=ExternalGrantResponse)
+async def revoke_external_grant(
+    email: str,
+    payload: ExternalGrantRevokeRequest,
+    current_user: AuthenticatedUser = Depends(require_admin_session_write),
+) -> ExternalGrantResponse:
+    """Revoke an address's grant `grant_id`: 409 unless that is the
+    address's current unrevoked grant (it was revoked or replaced meanwhile). The row is kept (revoked_at/revoked_by).
+    Sessions and API keys of the address stop working on their next request
+    in this process, and within EXTERNAL_GRANTS_TTL_SECONDS in any other."""
+    if not mysql_user_store_enabled():
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=GRANTS_READ_ONLY_DETAIL)
+    target = email.strip().lower()
+    actor = normalize_actor(current_user.email)
+    store = _store()
+    try:
+        grant = await store.revoke_external_grant(target, revoked_by=actor, grant_id=payload.grant_id)
+    except (ExternalGrantNotFound, ValueError):
+        raise HTTPException(status_code=404, detail=GRANT_NOT_FOUND_DETAIL) from None
+    except ExternalGrantChanged:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=GRANT_CHANGED_DETAIL) from None
+    except UserStoreUnavailable as exc:
+        raise _store_unavailable(exc) from None
+    invalidate_external_grants()
+    logger.info("Admin %s revoked external access for %s", actor, target)
+    return ExternalGrantResponse(grant=_grant_info(grant), created=False)

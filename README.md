@@ -86,6 +86,32 @@ authenticated session, and key use rechecks the owner against the current lists.
 A previously issued key remains usable if its owner is later added to the
 override, regardless of which provider created that key.
 
+Admins can also manage external access without a redeploy: the **External
+access** section of `/admin/users` (API: `/v1/admin/external-access`, admin
+browser sessions only; API keys get 403) adds an address with a required reason
+and an optional expiry date (at most 5 years ahead), and revokes it.
+Every grant and revocation records the acting admin and is kept as history.
+Grants need `USER_STORE_BACKEND=mysql` (table `external_access_grants`) and
+follow the same rules as `ADDITIONAL_ALLOWED_EMAILS`: Google (or dev) sign-in
+only, SAML/Keycloak refused. Addresses already admitted by
+`ALLOWED_EMAIL_DOMAINS` / `ALLOWED_EMAILS` are rejected, since they need no
+grant. The effective list is `ADDITIONAL_ALLOWED_EMAILS` plus active grants;
+the environment variable remains supported as a bootstrap/fallback (it can't be
+edited from the UI). A revocation or expiry also ends the address's existing
+sessions and API keys: immediately in the server process that made the change,
+and within 30 seconds in any other (each process caches the active grants for
+up to 30 seconds). Only Google, dev and API-key requests whose access depends on
+a grant read them (never domain users or SAML/Keycloak sign-ins). One read runs
+at a time per server process, in the background, over its own short-lived MySQL
+connection (never one from the shared pool; with `MYSQL_SSL_CA` set it is
+TLS-only, like the pool's). Requests wait for it at most
+`EXTERNAL_GRANTS_REFRESH_TIMEOUT_SECONDS` (default 2); the read itself is
+cancelled after `EXTERNAL_GRANTS_READ_TIMEOUT_SECONDS` (default 10, also its
+MySQL `MAX_EXECUTION_TIME`), and app shutdown cancels it. No new read starts
+until 5 seconds after a failure or timeout. Until a read succeeds, grants are not
+honored (fail closed, with a warning logged) while `ADDITIONAL_ALLOWED_EMAILS`
+and normal domain users are unaffected.
+
 ## Third-Party API Keys (used by ACGC)
 
 These are keys for outside services that ACGC itself calls. To get a key for

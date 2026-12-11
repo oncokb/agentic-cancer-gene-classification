@@ -15,7 +15,7 @@ import asyncio
 import copy
 from dataclasses import replace
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from src.auth import UserStoreUnavailable
 from src.pipeline.user_store import (
@@ -31,6 +31,10 @@ from src.pipeline.user_store import (
     CuratorRequestNotFound,
     CuratorRequestPage,
     DuplicatePendingCuratorRequest,
+    ExternalAccessGrant,
+    ExternalAccessGrantPage,
+    ExternalGrantChanged,
+    ExternalGrantNotFound,
     LastActiveAdmin,
     LoginIdentity,
     RoleChange,
@@ -40,6 +44,7 @@ from src.pipeline.user_store import (
     UserPage,
     UserRecord,
     check_access_change,
+    check_grant_reason,
     check_limit,
     check_role,
     check_status,
@@ -70,6 +75,8 @@ class FakeUserStore:
         self._users: Dict[str, UserRecord] = {}
         self._requests: Dict[int, CuratorRequest] = {}
         self._role_changes: List[RoleChange] = []
+        self._grants: List[ExternalAccessGrant] = []
+        self._next_grant_id = 1
         self._next_request_id = 1
         self._next_change_id = 1
         self._lock = asyncio.Lock()
@@ -460,3 +467,70 @@ class FakeUserStore:
         page = changes[:limit]
         next_cursor = encode_id_cursor(page[-1].id) if len(changes) > limit else None
         return RoleChangePage(changes=page, next_cursor=next_cursor)
+
+    def _unrevoked_grant_index(self, email: str) -> Optional[int]:
+        for index, grant in enumerate(self._grants):
+            if grant.email == email and grant.revoked_at is None:
+                return index
+        return None
+
+    async def add_external_grant(
+        self, email: str, *, granted_by: str, reason: str, expires_at: Optional[datetime] = None,
+    ) -> Tuple[ExternalAccessGrant, bool]:
+        clean = normalize_email(email)
+        actor = normalize_actor(granted_by)
+        reason = check_grant_reason(reason)
+        self._check_available("add_external_grant")
+        async with self._lock:
+            now = _db_time()
+            index = self._unrevoked_grant_index(clean)
+            if index is not None:
+                existing = self._grants[index]
+                if existing.status(now) == "active":
+                    return existing, False
+                self._grants[index] = replace(existing, revoked_at=now, revoked_by=actor)
+            grant = ExternalAccessGrant(
+                id=self._next_grant_id, email=clean, granted_by=actor, reason=reason, created_at=now,
+                expires_at=_db_time(expires_at) if expires_at is not None else None,
+                revoked_at=None, revoked_by=None,
+            )
+            self._next_grant_id += 1
+            self._grants.append(grant)
+            return grant, True
+
+    async def revoke_external_grant(
+        self, email: str, *, revoked_by: str, grant_id: Optional[int] = None,
+    ) -> ExternalAccessGrant:
+        clean = normalize_email(email)
+        actor = normalize_actor(revoked_by)
+        self._check_available("revoke_external_grant")
+        async with self._lock:
+            index = self._unrevoked_grant_index(clean)
+            if grant_id is not None and (index is None or self._grants[index].id != grant_id):
+                raise ExternalGrantChanged(clean)
+            if index is None:
+                raise ExternalGrantNotFound(clean)
+            revoked = replace(self._grants[index], revoked_at=_db_time(), revoked_by=actor)
+            self._grants[index] = revoked
+            return revoked
+
+    async def list_external_grants(
+        self, *, limit: int = DEFAULT_PAGE_LIMIT, cursor: Optional[str] = None,
+    ) -> ExternalAccessGrantPage:
+        limit = check_limit(limit)
+        before = decode_id_cursor(cursor) if cursor is not None else None
+        self._check_available("list_external_grants")
+        async with self._lock:
+            grants = [g for g in self._grants if before is None or g.id < before]
+        grants.sort(key=lambda g: g.id, reverse=True)
+        page = grants[:limit]
+        next_cursor = encode_id_cursor(page[-1].id) if len(grants) > limit else None
+        return ExternalAccessGrantPage(grants=page, next_cursor=next_cursor)
+
+    async def list_active_external_grants(
+        self, at: Optional[datetime] = None,
+    ) -> List[ExternalAccessGrant]:
+        self._check_available("list_active_external_grants")
+        now = _db_time(at)
+        async with self._lock:
+            return [g for g in self._grants if g.status(now) == "active"]

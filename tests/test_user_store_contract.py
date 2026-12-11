@@ -63,7 +63,7 @@ async def backend(request):
         async with store._pool.acquire() as conn:
             async with conn.cursor() as cursor:
                 pattern = f"%@{domain}"
-                for table in ("role_changes", "curator_requests", "users"):
+                for table in ("role_changes", "curator_requests", "external_access_grants", "users"):
                     await cursor.execute(f"DELETE FROM {table} WHERE email LIKE %s", (pattern,))
         await store.close()
 
@@ -910,3 +910,108 @@ async def test_list_role_changes_paginates_newest_first(store, email):
     second = await store.list_role_changes(email=address, limit=2, cursor=first.next_cursor)
     values = [c.new_value for c in first.changes + second.changes]
     assert values == ["viewer", "admin", "curator"] and second.next_cursor is None
+
+
+# ---------------------------------------------------------------------------
+# External access grants
+# ---------------------------------------------------------------------------
+
+
+async def test_external_grant_add_is_idempotent_and_revocation_keeps_history(store, email):
+    address = email("guest")
+    admin = email("admin")
+    grant, created = await store.add_external_grant(
+        f"  {address.upper()} ", granted_by=admin.upper(), reason=" volunteer ",
+    )
+    assert created and grant.email == address and grant.granted_by == admin
+    assert grant.reason == "volunteer" and grant.status() == "active" and grant.expires_at is None
+    again, created_again = await store.add_external_grant(address, granted_by=admin, reason="other")
+    assert not created_again and again.id == grant.id and again.reason == "volunteer"
+
+    active = [g.email for g in await store.list_active_external_grants()]
+    assert address in active
+
+    revoked = await store.revoke_external_grant(address, revoked_by=admin)
+    assert revoked.status() == "revoked" and revoked.revoked_by == admin and revoked.id == grant.id
+    with pytest.raises(user_store.ExternalGrantNotFound):
+        await store.revoke_external_grant(address, revoked_by=admin)
+    assert address not in [g.email for g in await store.list_active_external_grants()]
+
+    regrant, created = await store.add_external_grant(address, granted_by=admin, reason="back")
+    assert created and regrant.id != grant.id
+    rows = [g for g in (await store.list_external_grants(limit=500)).grants if g.email == address]
+    assert [(g.id, g.status()) for g in rows] == [(regrant.id, "active"), (grant.id, "revoked")]
+
+
+async def test_external_grant_expiry(store, email):
+    address = email("expiring")
+    admin = email("admin")
+    now = datetime.now(timezone.utc)
+    grant, _ = await store.add_external_grant(
+        address, granted_by=admin, reason="short", expires_at=now + timedelta(hours=1),
+    )
+    assert grant.expires_at == (now + timedelta(hours=1))
+    assert address in [g.email for g in await store.list_active_external_grants()]
+    later = now + timedelta(hours=2)
+    assert address not in [g.email for g in await store.list_active_external_grants(later)]
+    assert grant.status(later) == "expired"
+
+    expired_address = email("expired")
+    old, _ = await store.add_external_grant(
+        expired_address, granted_by=admin, reason="old", expires_at=now - timedelta(seconds=1),
+    )
+    assert old.status() == "expired"
+    assert expired_address not in [g.email for g in await store.list_active_external_grants()]
+    # Re-granting closes the expired grant and opens a new one.
+    new, created = await store.add_external_grant(expired_address, granted_by=admin, reason="renew")
+    assert created and new.id != old.id
+    rows = [g for g in (await store.list_external_grants(limit=500)).grants if g.email == expired_address]
+    assert [g.status() for g in rows] == ["active", "revoked"]
+    assert rows[1].revoked_by == admin
+    # An expired grant can be revoked too.
+    await store.revoke_external_grant(email("expiring"), revoked_by=admin)
+
+
+async def test_external_grant_validation_and_pagination(store, email):
+    admin = email("admin")
+    with pytest.raises(ValueError):
+        await store.add_external_grant(email("x"), granted_by=admin, reason="  ")
+    with pytest.raises(ValueError):
+        await store.add_external_grant("not-an-email", granted_by=admin, reason="r")
+    ids = []
+    for i in range(3):
+        grant, _ = await store.add_external_grant(email(f"p{i}"), granted_by=admin, reason="r")
+        ids.append(grant.id)
+    first = await store.list_external_grants(limit=2)
+    assert [g.id for g in first.grants][:2] == ids[::-1][:2] and first.next_cursor
+    second = await store.list_external_grants(limit=2, cursor=first.next_cursor)
+    assert ids[0] in [g.id for g in second.grants]
+    with pytest.raises(ValueError):
+        await store.list_external_grants(cursor="!!")
+
+
+async def test_concurrent_external_grant_adds_create_one_grant(store, email):
+    """Concurrent adds for one email deadlock or hit the unique index on
+    MySQL; the losers retry and return the winner's grant."""
+    for round_ in range(5):
+        address = email(f"racer{round_}")
+        results = await asyncio.gather(*[
+            store.add_external_grant(address, granted_by=email(f"admin{i}"), reason=f"r{i}") for i in range(10)
+        ])
+        assert sum(created for _, created in results) == 1
+        assert len({grant.id for grant, _ in results}) == 1
+        rows = [g for g in (await store.list_external_grants(limit=500)).grants if g.email == address]
+        assert len(rows) == 1 and rows[0].status() == "active"
+
+
+async def test_revoke_with_a_stale_grant_id_is_refused(store, email):
+    address = email("replaced")
+    admin = email("admin")
+    first, _ = await store.add_external_grant(address, granted_by=admin, reason="first")
+    await store.revoke_external_grant(address, revoked_by=admin, grant_id=first.id)
+    second, _ = await store.add_external_grant(address, granted_by=admin, reason="second")
+    with pytest.raises(user_store.ExternalGrantChanged):
+        await store.revoke_external_grant(address, revoked_by=admin, grant_id=first.id)
+    assert [g.id for g in await store.list_active_external_grants() if g.email == address] == [second.id]
+    revoked = await store.revoke_external_grant(address, revoked_by=admin, grant_id=second.id)
+    assert revoked.id == second.id and revoked.status() == "revoked"
