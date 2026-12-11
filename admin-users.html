@@ -72,6 +72,50 @@
         <button class="primary-action hidden" id="admin-load-more" type="button">Load more</button>
       </section>
 
+      <section class="api-keys-card" id="external-access" aria-labelledby="external-heading">
+        <div class="api-keys-list-heading">
+          <h2 id="external-heading">External access</h2>
+        </div>
+        <p class="api-keys-lead">
+          Let individual addresses outside the allowed email domains use the app, e.g. a
+          collaborator's Gmail account. These users must sign in with Google; SSO sign-in is
+          refused for them. A revocation or expiry applies within 30 seconds, including to their
+          open sessions and API keys.
+        </p>
+        <p class="api-keys-warning hidden" id="external-readonly" role="status">
+          External access grants need the MySQL user store (USER_STORE_BACKEND=mysql). Use
+          ADDITIONAL_ALLOWED_EMAILS instead.
+        </p>
+        <p class="api-keys-empty hidden" id="external-env"></p>
+        <form class="admin-users-filters hidden" id="external-form">
+          <input id="external-email" type="email" placeholder="collaborator@example.com" aria-label="Email address" maxlength="255" required />
+          <input id="external-reason" type="text" placeholder="Reason (required)" aria-label="Reason" maxlength="1000" required />
+          <label for="external-expires">Expires after</label>
+          <input id="external-expires" type="date" aria-label="Expiry date (optional)" />
+          <button class="primary-action" type="submit" id="external-add">Grant access</button>
+        </form>
+        <p class="api-keys-form-error hidden" id="external-error" role="alert"></p>
+        <p class="api-keys-empty hidden" id="external-message" role="status"></p>
+        <p class="api-keys-empty hidden" id="external-empty">No external access grants.</p>
+        <div class="api-keys-table-wrap">
+          <table class="api-keys-table hidden" id="external-table">
+            <thead>
+              <tr>
+                <th>Email</th>
+                <th>Reason</th>
+                <th>Granted by</th>
+                <th>Created</th>
+                <th>Expires</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="external-tbody"></tbody>
+          </table>
+        </div>
+        <button class="primary-action hidden" id="external-more" type="button">Load more</button>
+      </section>
+
       <section class="api-keys-card hidden" id="admin-log" aria-labelledby="admin-log-heading">
         <div class="api-keys-list-heading">
           <h2 id="admin-log-heading">Change log</h2>
@@ -135,6 +179,20 @@
         <div class="modal-footer api-keys-modal-actions">
           <button type="button" id="admin-confirm-cancel">Cancel</button>
           <button class="primary-action" type="button" id="admin-confirm-ok">Confirm</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-backdrop hidden" id="external-confirm" role="dialog" aria-modal="true" aria-labelledby="external-confirm-title">
+      <div class="feedback-modal">
+        <div class="modal-header">
+          <h2 id="external-confirm-title">Revoke external access</h2>
+        </div>
+        <p id="external-confirm-message"></p>
+        <p class="api-keys-form-error hidden" id="external-confirm-error" role="alert"></p>
+        <div class="modal-footer api-keys-modal-actions">
+          <button type="button" id="external-confirm-cancel">Cancel</button>
+          <button class="danger-action" type="button" id="external-confirm-ok">Revoke</button>
         </div>
       </div>
     </div>
