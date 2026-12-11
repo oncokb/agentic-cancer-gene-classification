@@ -510,10 +510,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 
 async def _run(args: argparse.Namespace) -> int:
-    import aiomysql
     import redis.asyncio as redis_asyncio
 
     from src.config import settings
+    from src.mysql_tls import create_mysql_pool
     from src.pipeline.run_store import RunStore, _mysql_connection_kwargs
 
     redis_url = (args.redis_url or settings.redis_url).strip()
@@ -529,7 +529,7 @@ async def _run(args: argparse.Namespace) -> int:
     try:
         # A pool on the existing schema, not RunStore.create(): the app has
         # already created the user tables, and this script runs no DDL.
-        pool = await aiomysql.create_pool(**_mysql_connection_kwargs(), autocommit=True, minsize=1, maxsize=2)
+        pool = await create_mysql_pool(**_mysql_connection_kwargs(), autocommit=True, minsize=1, maxsize=2)
     except Exception as exc:
         await client.aclose()
         print(f"Cannot connect to MySQL: {type(exc).__name__}", file=sys.stderr)
