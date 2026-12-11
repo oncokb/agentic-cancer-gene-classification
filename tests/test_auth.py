@@ -77,7 +77,6 @@ def test_is_email_allowed_with_user_allowlist(monkeypatch):
     assert "not on the authorized user list" in reason
 
 
-
 def test_additional_allowed_emails_override(monkeypatch):
     monkeypatch.setattr(settings, "allowed_email_domains", "mskcc.org")
     monkeypatch.setattr(settings, "allowed_emails", "curator@mskcc.org")
@@ -225,6 +224,28 @@ def test_dev_login_allowed_and_blocked(monkeypatch):
     assert "Domain Not Authorized" in resp_blocked.text
     assert "intruder@gmail.com" in resp_blocked.text
     assert "@mskcc.org" in resp_blocked.text
+
+
+
+def test_additional_email_dev_login_and_session(monkeypatch):
+    monkeypatch.setattr(settings, "auth_enabled", True)
+    monkeypatch.setattr(settings, "dev_login_enabled", True)
+    monkeypatch.setattr(settings, "auth_secret_key", "secret-key-for-testing")
+    monkeypatch.setattr(settings, "jit_require_admin_approval", False)
+    monkeypatch.setattr(settings, "allowed_email_domains", "mskcc.org")
+    monkeypatch.setattr(settings, "allowed_emails", "curator@mskcc.org")
+    monkeypatch.setattr(settings, "additional_allowed_emails", "collaborator@example.com")
+    client = TestClient(app)
+
+    response = client.get("/auth/dev/login", params={"email": "collaborator@example.com"}, follow_redirects=False)
+    assert response.status_code == 303
+    assert settings.auth_cookie_name in client.cookies
+    protected = client.get("/v1/annotate/jobs/nonexistent-id")
+    assert protected.status_code == 404
+    assert protected.json()["detail"] == "Annotation job not found"
+
+    denied = TestClient(app).get("/auth/dev/login", params={"email": "unlisted@example.com"})
+    assert denied.status_code == 403
 
 
 def test_protected_routes_enforce_auth_when_enabled(monkeypatch):
@@ -551,6 +572,21 @@ def test_saml_acs_rejections(monkeypatch):
     assert resp_group.status_code == 403
     assert "Access Restricted" in resp_group.text
     assert "MSK-OncoKB-Curators" in resp_group.text
+
+
+def test_additional_email_does_not_bypass_saml_groups(monkeypatch):
+    monkeypatch.setattr(settings, "auth_enabled", True)
+    monkeypatch.setattr(settings, "saml_enabled", True)
+    monkeypatch.setattr(settings, "allowed_email_domains", "mskcc.org")
+    monkeypatch.setattr(settings, "additional_allowed_emails", "collaborator@example.com")
+    monkeypatch.setattr(settings, "saml_allowed_groups", "required-group")
+    assertion = make_mock_saml_response(
+        email="collaborator@example.com", name="Collaborator", groups=["other-group"]
+    )
+    response = TestClient(app).post("/auth/saml/acs", data={"SAMLResponse": assertion})
+    assert response.status_code == 403
+    assert "required-group" in response.text
+    assert settings.auth_cookie_name not in response.cookies
 
 
 # Redis semantics: IdP groups map to the admin role. With MySQL they never

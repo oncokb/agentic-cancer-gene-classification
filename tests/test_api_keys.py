@@ -373,7 +373,6 @@ def test_disallowed_user_key_rejected(store, monkeypatch):
     assert TestClient(app).get(PROTECTED, headers=_bearer(created["key"])).status_code == 401
 
 
-
 def test_additional_email_allows_api_key_owner_recheck(store, monkeypatch):
     created = _create_key(_session_client())
     monkeypatch.setattr(settings, "allowed_email_domains", "example.com")
