@@ -129,6 +129,8 @@ def mysql_connection_kwargs(acgc_settings: Any) -> Dict[str, Any]:
     """Connection kwargs from ACGC's public settings, same precedence as the
     RunStore uses: DB_URL (jdbc:mysql://host:port[/db][?...]) and
     DB_USERNAME/DB_PASSWORD win over MYSQL_HOST/PORT/USER/PASSWORD."""
+    from src.mysql_tls import mysql_tls_kwargs
+
     db_url = (acgc_settings.db_url or "").strip()
     if db_url:
         prefix = "jdbc:mysql://"
@@ -147,6 +149,8 @@ def mysql_connection_kwargs(acgc_settings: Any) -> Dict[str, Any]:
         "user": acgc_settings.db_username or acgc_settings.mysql_user,
         "password": acgc_settings.db_password or acgc_settings.mysql_password,
         "db": acgc_settings.mysql_database,
+        # Same optional TLS as the RunStore (MYSQL_SSL_CA); empty when unset.
+        **mysql_tls_kwargs(acgc_settings.mysql_ssl_ca),
     }
 
 
@@ -509,17 +513,24 @@ class MySQLExpressionContextStore:
 
     @classmethod
     async def create(cls, maxsize: int = 2) -> "MySQLExpressionContextStore":
-        import aiomysql
-
         from src.config import settings as acgc_settings
+        from src.mysql_tls import create_mysql_pool, verify_pool_tls
 
-        pool = await aiomysql.create_pool(
+        # aiomysql.create_pool itself unless MYSQL_SSL_CA is set.
+        pool = await create_mysql_pool(
             **mysql_connection_kwargs(acgc_settings),
             autocommit=True,
             minsize=1,
             maxsize=maxsize,
             pool_recycle=acgc_settings.mysql_pool_recycle_seconds,
         )
+        if acgc_settings.mysql_ssl_ca:
+            try:
+                await verify_pool_tls(pool)
+            except BaseException:
+                pool.close()
+                await pool.wait_closed()
+                raise
         return cls(pool)
 
     async def close(self) -> None:

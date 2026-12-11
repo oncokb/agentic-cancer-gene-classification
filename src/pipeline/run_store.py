@@ -23,6 +23,7 @@ import pymysql
 from src.api_keys import ApiKeyRecord
 from src.config import settings
 from src.models.schema import GeneAnnotation, PMIDEvidenceRecord
+from src.mysql_tls import create_mysql_pool, mysql_tls_kwargs, verify_pool_tls
 from src.pipeline.curation_store import CurationStoreMixin
 from src.pipeline.user_store import UserStoreMixin
 
@@ -285,6 +286,8 @@ def _mysql_connection_kwargs() -> Dict[str, Any]:
         "user": settings.db_username or settings.mysql_user,
         "password": settings.db_password or settings.mysql_password,
         "db": settings.mysql_database,
+        # Empty unless MYSQL_SSL_CA is set; raises if that bundle can't be loaded.
+        **mysql_tls_kwargs(settings.mysql_ssl_ca),
     }
 
 
@@ -300,7 +303,8 @@ class RunStore(CurationStoreMixin, UserStoreMixin):
 
     @classmethod
     async def create(cls) -> "RunStore":
-        pool = await aiomysql.create_pool(
+        # aiomysql.create_pool itself unless MYSQL_SSL_CA is set.
+        pool = await create_mysql_pool(
             **_mysql_connection_kwargs(),
             autocommit=True,
             minsize=settings.mysql_pool_minsize,
@@ -309,6 +313,8 @@ class RunStore(CurationStoreMixin, UserStoreMixin):
         )
         store = cls(pool)
         try:
+            if settings.mysql_ssl_ca:
+                await verify_pool_tls(pool)
             await store._ensure_schema()
         except BaseException:
             await store.close()

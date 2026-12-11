@@ -225,6 +225,14 @@ class Settings(BaseSettings):
     db_username: str = ""
     db_password: str = ""
 
+    # Optional verified TLS for MySQL: path to a PEM CA bundle (e.g. the RDS
+    # global bundle, /app/certs/rds-global-bundle.pem in the image). When set,
+    # connections require TLS with certificate + hostname verification and a
+    # server not offering TLS is refused before authentication; empty (the
+    # default) leaves them as-is.
+    # See src/mysql_tls.py.
+    mysql_ssl_ca: str = ""
+
     # Upper bound on how long startup schema changes to `runs` wait for the
     # table's metadata lock. On timeout the app starts without them (see
     # RunStore._ensure_runs_schema) instead of stalling behind long queries.

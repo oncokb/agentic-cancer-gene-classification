@@ -933,6 +933,37 @@ python -m benchmarks.warm_literature_cache \
 The warmer only runs Tier 1 PubMed retrieval, so it populates Redis-backed
 `esearch`/`efetch` cache entries without invoking Tier 2 agentic retrieval.
 
+### MySQL TLS (RDS)
+
+MySQL connections are plaintext by default, which is what local
+`docker compose` and CI's `mysql:8` expect. To require verified TLS, set
+`MYSQL_SSL_CA` to a PEM CA bundle. The image ships the Amazon RDS global bundle
+at `/app/certs/rds-global-bundle.pem` but does not enable it; each deployment
+opts in:
+
+```bash
+MYSQL_SSL_CA=/app/certs/rds-global-bundle.pem
+```
+
+With it set, every MySQL pool (the run store, and the expression-context module
+when enabled) connects with certificate and hostname verification
+(`CERT_REQUIRED`, `check_hostname`), and startup fails if the bundle is missing
+or unreadable. A connection never falls back to plaintext: if the server's
+handshake does not offer TLS, the connection is refused before any
+authentication data is sent. This applies to every connection the pool opens,
+including reconnects. Startup also confirms the session cipher server-side.
+
+- Connect via the RDS instance endpoint hostname (`MYSQL_HOST` or `DB_URL`),
+  not a CNAME or RDS Proxy endpoint, because the hostname must match the
+  server certificate.
+- On a new RDS instance, set the parameter `require_secure_transport=ON` so the
+  server itself rejects plaintext clients.
+- Verify from a client session: `SHOW SESSION STATUS LIKE 'Ssl_cipher';` must
+  return a non-empty cipher.
+- An existing instance must not still use the expired `rds-ca-2019` CA; rotate
+  it to a current CA (e.g. `rds-ca-rsa2048-g1`) before enabling
+  `MYSQL_SSL_CA` against it.
+
 ### Curator overrides
 
 Curators can replace parts of the pipeline's output with a vetted version that
