@@ -80,6 +80,11 @@ set, further restricts access to listed emails in those domains. To admit
 individual external collaborators regardless of either restriction, set
 `ADDITIONAL_ALLOWED_EMAILS` to a comma-separated list such as
 `collaborator@example.com`. It is empty by default; matching is case-insensitive.
+These external users must sign in with Google (or dev login for local testing).
+Existing API keys do not record the creating provider; key creation requires an
+authenticated session, and key use rechecks the owner against the current lists.
+A previously issued key remains usable if its owner is later added to the
+override, regardless of which provider created that key.
 
 ## Third-Party API Keys (used by ACGC)
 

@@ -1812,7 +1812,7 @@ async def auth_callback_google(
             status_code=403,
         )
 
-    allowed, reason = is_email_allowed(email)
+    allowed, reason = is_email_allowed(email, provider="google")
     if not allowed:
         logger.warning("Rejected unauthorized domain login attempt: %s", email)
         return HTMLResponse(
@@ -1917,7 +1917,7 @@ async def auth_saml_acs(request: Request) -> Response:
         raise HTTPException(status_code=400, detail="SAML assertion did not contain an email address")
 
     # Domain verification
-    allowed, domain_reason = is_email_allowed(email)
+    allowed, domain_reason = is_email_allowed(email, provider="saml")
     if not allowed:
         logger.warning("Rejected unauthorized domain SAML login attempt: %s", email)
         return HTMLResponse(
@@ -2057,7 +2057,7 @@ async def auth_callback_keycloak(
     user = parse_keycloak_user(token_data, userinfo)
 
     # Validate authorization (domain & optional role check)
-    is_allowed, reason = is_email_allowed(user.email)
+    is_allowed, reason = is_email_allowed(user.email, provider="keycloak")
     if not is_allowed:
         logger.warning("Rejected Keycloak user with unauthorized domain: %s (%s)", user.email, reason)
         return HTMLResponse(
@@ -2170,7 +2170,7 @@ async def auth_dev_login(
 """.replace('?email=', f'?redirect_to={quote(validate_redirect_to(redirect_to), safe="")}&amp;email=')
         )
 
-    allowed, reason = is_email_allowed(email)
+    allowed, reason = is_email_allowed(email, provider="dev")
     if not allowed:
         return HTMLResponse(render_access_denied_html(email=email, reason=reason), status_code=403)
 

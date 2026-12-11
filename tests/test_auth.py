@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
+import json
 import zlib
 from typing import Optional
 from unittest.mock import AsyncMock, patch
@@ -13,6 +16,7 @@ from src.auth import (
     AuthenticatedUser,
     build_saml_authn_request,
     create_oauth_state,
+    create_session_token,
     decode_session_token,
     exchange_keycloak_code,
     get_keycloak_auth_url,
@@ -83,11 +87,39 @@ def test_additional_allowed_emails_override(monkeypatch):
     monkeypatch.setattr(settings, "additional_allowed_emails", " , Collaborator@Example.com , ")
 
     assert settings.additional_allowed_emails_list == ["collaborator@example.com"]
-    assert is_email_allowed("  COLLABORATOR@example.COM  ")[0]
+    assert is_email_allowed("  COLLABORATOR@example.COM  ", provider="google")[0]
     assert not is_email_allowed("unlisted@gmail.com")[0]
     assert is_email_allowed("curator@mskcc.org")[0]
     assert not is_email_allowed("other@mskcc.org")[0]
     assert not is_email_allowed("invalid-email")[0]
+
+
+
+@pytest.mark.parametrize("provider", ["google", "dev", "saml", "keycloak", None])
+def test_provider_restriction_preserves_normal_allowlists(monkeypatch, provider):
+    monkeypatch.setattr(settings, "allowed_email_domains", "mskcc.org")
+    monkeypatch.setattr(settings, "allowed_emails", "curator@mskcc.org")
+    monkeypatch.setattr(settings, "additional_allowed_emails", "curator@mskcc.org,collaborator@example.com")
+    assert is_email_allowed("curator@mskcc.org", provider=provider)[0]
+    assert is_email_allowed("collaborator@example.com", provider=provider)[0] == (provider in {"google", "dev"})
+
+
+@pytest.mark.parametrize("provider", ["google", "dev", "saml", "keycloak", None])
+@pytest.mark.parametrize("email", ["collaborator@example.com", "curator@mskcc.org"])
+def test_session_recheck_uses_signed_provider(monkeypatch, provider, email):
+    monkeypatch.setattr(settings, "auth_secret_key", "session-provider-secret")
+    monkeypatch.setattr(settings, "allowed_email_domains", "mskcc.org")
+    monkeypatch.setattr(settings, "allowed_emails", "")
+    monkeypatch.setattr(settings, "additional_allowed_emails", "collaborator@example.com")
+    user = AuthenticatedUser(email=email, name="User", domain=email.split("@")[-1], provider=provider or "google")
+    token = create_session_token(user)
+    if provider is None:
+        payload = json.loads(base64.urlsafe_b64decode(token.split(".")[0] + "=="))
+        del payload["provider"]
+        encoded = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode().rstrip("=")
+        signature = hmac.new(b"session-provider-secret", encoded.encode(), hashlib.sha256).digest()
+        token = encoded + "." + base64.urlsafe_b64encode(signature).decode().rstrip("=")
+    assert (decode_session_token(token) is not None) == (email.endswith("@mskcc.org") or provider in {"google", "dev"})
 
 
 def test_session_token_lifecycle(monkeypatch):
@@ -279,6 +311,33 @@ def test_protected_routes_enforce_auth_when_enabled(monkeypatch):
         headers={"Authorization": f"Bearer {token}"},
     )
     assert resp3.status_code == 404
+
+
+
+@pytest.mark.parametrize("provider", ["google", "keycloak"])
+@pytest.mark.parametrize("email", ["collaborator@example.com", "curator@mskcc.org"])
+def test_oauth_provider_override_login(monkeypatch, provider, email):
+    monkeypatch.setattr(settings, "auth_enabled", True)
+    monkeypatch.setattr(settings, "auth_secret_key", "oauth-provider-secret")
+    monkeypatch.setattr(settings, "jit_require_admin_approval", False)
+    monkeypatch.setattr(settings, "allowed_email_domains", "mskcc.org")
+    monkeypatch.setattr(settings, "allowed_emails", "")
+    monkeypatch.setattr(settings, "additional_allowed_emails", "collaborator@example.com")
+    monkeypatch.setattr(settings, "keycloak_client_id", "test-client")
+    monkeypatch.setattr(settings, "keycloak_allowed_roles", "")
+    userinfo = {"email": email, "email_verified": True, "name": "User"}
+    state = create_oauth_state("/")
+    with patch(f"src.main.exchange_{provider}_code", AsyncMock(return_value={"access_token": "token"})), \
+         patch(f"src.main.get_{provider}_user_info", AsyncMock(return_value=userinfo)):
+        response = TestClient(app).get(
+            f"/auth/callback/{provider}", params={"code": "code", "state": state}, follow_redirects=False
+        )
+    if provider == "keycloak" and email == "collaborator@example.com":
+        assert response.status_code == 403
+        assert "only sign in with Google" in response.text
+    else:
+        assert response.status_code == 303
+        assert decode_session_token(response.cookies.get(settings.auth_cookie_name)).email == email
 
 
 @pytest.mark.asyncio
@@ -585,7 +644,7 @@ def test_additional_email_does_not_bypass_saml_groups(monkeypatch):
     )
     response = TestClient(app).post("/auth/saml/acs", data={"SAMLResponse": assertion})
     assert response.status_code == 403
-    assert "required-group" in response.text
+    assert "only sign in with Google" in response.text
     assert settings.auth_cookie_name not in response.cookies
 
 

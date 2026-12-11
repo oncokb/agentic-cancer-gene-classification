@@ -654,7 +654,7 @@ def get_auth_secret_key() -> str:
     return _ephemeral_secret
 
 
-def is_email_allowed(email: str) -> Tuple[bool, str]:
+def is_email_allowed(email: str, provider: Optional[str] = None) -> Tuple[bool, str]:
     """
     Validates whether an email is permitted access based on domain whitelist
     (@mskcc.org and @openevidence.com) and optional explicit user allowlist.
@@ -663,11 +663,19 @@ def is_email_allowed(email: str) -> Tuple[bool, str]:
     if "@" not in clean_email:
         return False, "Invalid email address format."
 
-    if clean_email in settings.additional_allowed_emails_list:
-        return True, "Authorized"
-
     domain = clean_email.split("@")[-1]
     allowed_domains = settings.allowed_domains_list
+
+    allowed_emails = settings.allowed_emails_list
+    normally_allowed = (not allowed_domains or domain in allowed_domains) and (
+        not allowed_emails or clean_email in allowed_emails
+    )
+    if normally_allowed:
+        return True, "Authorized"
+    if clean_email in settings.additional_allowed_emails_list:
+        if provider in {"google", "dev", "api_key"}:
+            return True, "Authorized"
+        return False, "This account may only sign in with Google."
 
     if allowed_domains and domain not in allowed_domains:
         allowed_desc = ", ".join(f"@{d}" for d in allowed_domains)
@@ -676,7 +684,6 @@ def is_email_allowed(email: str) -> Tuple[bool, str]:
             f"Domain '@{domain}' is not authorized. Access is strictly limited to {allowed_desc} accounts.",
         )
 
-    allowed_emails = settings.allowed_emails_list
     if allowed_emails and clean_email not in allowed_emails:
         return (
             False,
@@ -761,7 +768,7 @@ def decode_session_token(token: str) -> Optional[AuthenticatedUser]:
             return None
 
         email = payload.get("email", "").strip().lower()
-        allowed, reason = is_email_allowed(email)
+        allowed, reason = is_email_allowed(email, provider=payload.get("provider"))
         if not allowed:
             logger.warning("Session token rejected for %s: %s", email, reason)
             return None
@@ -1187,7 +1194,9 @@ async def _verify_api_key(request: Request, plaintext: str) -> Tuple[Optional[Au
     # Re-check the owner against the live allowlist so offboarded users and
     # domains lose access even though their key was never revoked.
     owner_email = record.owner_email.strip().lower()
-    allowed, reason = is_email_allowed(owner_email)
+    # Keys are created only through an authenticated session; existing records
+    # do not retain the provider that created them.
+    allowed, reason = is_email_allowed(owner_email, provider="api_key")
     if not allowed:
         logger.warning("API key %s rejected for %s: %s", record.id, owner_email, reason)
         return None, "invalid"
