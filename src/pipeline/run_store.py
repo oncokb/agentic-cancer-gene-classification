@@ -298,20 +298,24 @@ class RunsSchemaUpgradeError(RuntimeError):
 class RunStore(CurationStoreMixin, UserStoreMixin):
     """Save/fetch runs and reusable gene annotations. Calling code never issues raw SQL."""
 
-    def __init__(self, pool: aiomysql.Pool):
+    def __init__(self, pool: aiomysql.Pool, connection_kwargs: Optional[Dict[str, Any]] = None):
         self._pool = pool
+        # The pool's connection settings (TLS context included), for the
+        # standalone connections some reads use (UserStoreMixin's grants read).
+        self._connection_kwargs = connection_kwargs
 
     @classmethod
     async def create(cls) -> "RunStore":
         # aiomysql.create_pool itself unless MYSQL_SSL_CA is set.
+        connection_kwargs = _mysql_connection_kwargs()
         pool = await create_mysql_pool(
-            **_mysql_connection_kwargs(),
+            **connection_kwargs,
             autocommit=True,
             minsize=settings.mysql_pool_minsize,
             maxsize=settings.mysql_pool_maxsize,
             pool_recycle=settings.mysql_pool_recycle_seconds,
         )
-        store = cls(pool)
+        store = cls(pool, connection_kwargs)
         try:
             if settings.mysql_ssl_ca:
                 await verify_pool_tls(pool)

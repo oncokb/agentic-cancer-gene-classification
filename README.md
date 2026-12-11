@@ -103,7 +103,8 @@ and within 30 seconds in any other (each process caches the active grants for
 up to 30 seconds). Only Google, dev and API-key requests whose access depends on
 a grant read them (never domain users or SAML/Keycloak sign-ins). One read runs
 at a time per server process, in the background, over its own short-lived MySQL
-connection (never one from the shared pool). Requests wait for it at most
+connection (never one from the shared pool; with `MYSQL_SSL_CA` set it is
+TLS-only, like the pool's). Requests wait for it at most
 `EXTERNAL_GRANTS_REFRESH_TIMEOUT_SECONDS` (default 2); the read itself is
 cancelled after `EXTERNAL_GRANTS_READ_TIMEOUT_SECONDS` (default 10, also its
 MySQL `MAX_EXECUTION_TIME`), and app shutdown cancels it. No new read starts

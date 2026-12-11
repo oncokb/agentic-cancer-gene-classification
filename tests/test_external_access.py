@@ -895,3 +895,77 @@ def test_stalled_mysql_read_never_touches_the_shared_pool(store, monkeypatch):
             await asyncio.wait_for(run_store.close(), timeout=5)
 
     asyncio.run(scenario())
+
+
+def test_grant_read_tls_against_real_mysql(store, monkeypatch):
+    """Real MySQL with TLS (opt-in: ACGC_TEST_MYSQL_SSL_CA names the server's
+    CA bundle). The production MYSQL_SSL_CA context is applied to the
+    dedicated grants-read connection (here it refuses a server certificate
+    that strict verification rejects: fail closed). With the CA trusted and
+    only strict mode / the hostname check relaxed (test-only), the read goes
+    over a TLSRequiredConnection whose session reports an Ssl_cipher."""
+    import os
+    import ssl
+
+    from src import mysql_tls
+    from src.pipeline.run_store import RunStore, _mysql_connection_kwargs
+    from tests.test_user_store_contract import _mysql_unavailable
+
+    ca = os.environ.get("ACGC_TEST_MYSQL_SSL_CA", "")
+    if not ca:
+        pytest.skip("set ACGC_TEST_MYSQL_SSL_CA to the MySQL server's CA bundle")
+    monkeypatch.setattr(settings, "mysql_ssl_ca", "")
+
+    async def scenario():
+        try:
+            setup = await RunStore.create()  # plaintext pool, only to seed a grant
+        except Exception as exc:
+            if not _mysql_unavailable(exc):
+                raise
+            pytest.skip(f"MySQL not reachable: {exc}")
+        base = _mysql_connection_kwargs()
+        try:
+            async with setup._pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute("DELETE FROM external_access_grants WHERE email = %s", (GUEST,))
+            await setup.add_external_grant(GUEST, granted_by=ADMIN, reason="tls check")
+
+            # 1. The production context (CERT_REQUIRED, hostname, strict): refused, nothing read.
+            verifying = RunStore(None, {**base, **mysql_tls.mysql_tls_kwargs(ca)})
+            with pytest.raises(Exception) as excinfo:
+                await verifying.list_active_external_grants()
+            chain, cause = [], excinfo.value
+            while cause is not None:
+                chain.append(cause)
+                cause = cause.__cause__ or cause.__context__
+            assert any(isinstance(c, ssl.SSLCertVerificationError) for c in chain)
+
+            # 2. Test-only relaxed context: TLS really is in effect on the dedicated connection.
+            relaxed = ssl.create_default_context(cafile=ca)
+            relaxed.check_hostname = False
+            relaxed.verify_flags &= ~ssl.VERIFY_X509_STRICT
+            seen = {}
+            real_connect = mysql_tls.connect_mysql
+
+            async def inspecting_connect(**kwargs):
+                conn = await real_connect(**kwargs)
+                seen["class"] = type(conn)
+                seen["encrypted"] = mysql_tls.connection_is_encrypted(conn)
+                async with conn.cursor() as cur:
+                    await cur.execute("SHOW SESSION STATUS LIKE 'Ssl_cipher'")
+                    seen["cipher"] = (await cur.fetchone())[1]
+                return conn
+
+            monkeypatch.setattr(mysql_tls, "connect_mysql", inspecting_connect)
+            tls_store = RunStore(None, {**base, "ssl": relaxed})
+            grants = await tls_store.list_active_external_grants()
+            assert GUEST in [g.email for g in grants]
+            assert seen["class"] is mysql_tls.TLSRequiredConnection
+            assert seen["encrypted"] and seen["cipher"]
+        finally:
+            async with setup._pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute("DELETE FROM external_access_grants WHERE email = %s", (GUEST,))
+            await setup.close()
+
+    asyncio.run(scenario())

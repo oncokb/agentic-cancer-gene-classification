@@ -44,7 +44,6 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Dict, List, Optional, Protocol, Tuple
 
-import aiomysql
 import pymysql
 
 from src.auth import UserStoreUnavailable, describe_store_error
@@ -762,6 +761,9 @@ class UserStoreMixin:
     """User store methods for RunStore (expects `self._pool`, autocommit on)."""
 
     _pool: Any
+    # The pool's connection kwargs (RunStore.create sets them), for the
+    # dedicated grants-read connection; None: built from settings.
+    _connection_kwargs: Optional[Dict[str, Any]] = None
 
     async def _ensure_user_schema(self, cursor) -> None:
         await cursor.execute(_CREATE_USERS_TABLE_SQL)
@@ -1453,17 +1455,22 @@ class UserStoreMixin:
         """Grants neither revoked nor expired at `at` (default: now).
 
         Uses a dedicated connection (see _ACTIVE_GRANTS_SQL), closed on every
-        exit; cancelling this coroutine is safe and never touches the pool."""
+        exit; cancelling this coroutine is safe and never touches the pool.
+        The connection has the pool's settings, TLS policy included: with
+        MYSQL_SSL_CA set it is TLS-only (mysql_tls.connect_mysql), as the
+        pool's are."""
         from src.config import settings
+        from src.mysql_tls import connect_mysql
         from src.pipeline.run_store import _mysql_connection_kwargs  # run_store imports this module
 
         now = _to_db(at or utc_now())
         limit = settings.external_grants_read_timeout_seconds
         sql = _ACTIVE_GRANTS_SQL.format(max_ms=max(1, int(limit * 1000)))
+        connection_kwargs = self._connection_kwargs
+        if connection_kwargs is None:
+            connection_kwargs = _mysql_connection_kwargs()
         async with _store_errors("list_active_external_grants"):
-            conn = await aiomysql.connect(
-                **_mysql_connection_kwargs(), autocommit=True, connect_timeout=limit,
-            )
+            conn = await connect_mysql(**connection_kwargs, autocommit=True, connect_timeout=limit)
             try:
                 async with conn.cursor() as cur:
                     await cur.execute(sql, (now,))

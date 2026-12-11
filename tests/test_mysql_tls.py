@@ -23,6 +23,7 @@ from src.mysql_tls import (
     MySQLTLSError,
     TLSPool,
     TLSRequiredConnection,
+    connect_mysql,
     create_mysql_pool,
     mysql_tls_kwargs,
     verify_pool_tls,
@@ -498,3 +499,124 @@ async def test_expression_context_create_uses_guarded_pool_and_closes_when_unenc
         await MySQLExpressionContextStore.create()
     assert isinstance(passed["ssl"], ssl.SSLContext)
     assert pool.closed
+
+
+# --- standalone connections (connect_mysql) and the external-grants read ------
+
+
+async def test_connect_mysql_without_ssl_is_plain_aiomysql_connect(monkeypatch):
+    passed = {}
+    sentinel = object()
+
+    async def fake_connect(**kwargs):
+        passed.update(kwargs)
+        return sentinel
+
+    monkeypatch.setattr(aiomysql, "connect", fake_connect)
+    kwargs = {"host": "db.example.org", "port": 3306, "user": "svc", "password": "secret", "db": "acgc"}
+    assert await connect_mysql(**kwargs, autocommit=True) is sentinel
+    assert passed == {**kwargs, "autocommit": True}
+
+
+async def test_connect_mysql_refuses_server_without_tls_before_auth(fake_server, ssl_context):
+    with pytest.raises(MySQLTLSError, match="did not offer TLS"):
+        await connect_mysql(host="db.example.org", port=3306, user="svc", password="secret",
+                            db="acgc", ssl=ssl_context)
+    writer = fake_server["writers"][0]
+    assert bytes(writer.written) == b""  # nothing written: no SSL request, no credentials
+    assert writer.transport.closed
+
+
+async def test_connect_mysql_with_server_tls_proceeds_to_tls_upgrade(fake_server, ssl_context):
+    fake_server["offer_tls"] = True
+    with pytest.raises(Exception) as excinfo:
+        await connect_mysql(host="db.example.org", port=3306, user="svc", password="secret",
+                            db="acgc", ssl=ssl_context)  # the fake socket can't do TLS
+    assert not isinstance(excinfo.value, MySQLTLSError)
+    written = bytes(fake_server["writers"][0].written)
+    assert written and b"svc" not in written
+
+
+async def _run_store_with(monkeypatch, *, tls: bool):
+    """RunStore.create with the pool faked; returns (store, kwargs the pool got)."""
+    pool = _FakePool(row=("Ssl_cipher", "TLS_AES_256_GCM_SHA384"))
+    passed = {}
+
+    async def fake_pool(**kwargs):
+        passed.update(kwargs)
+        return pool
+
+    async def skip_schema(self):
+        pass
+
+    target = "src.pipeline.run_store.create_mysql_pool" if tls else "src.pipeline.run_store.aiomysql.create_pool"
+    monkeypatch.setattr(target, fake_pool)
+    monkeypatch.setattr(RunStore, "_ensure_schema", skip_schema)
+    return await RunStore.create(), passed
+
+
+async def test_grant_read_connection_uses_the_pools_tls_context(monkeypatch, ca_file):
+    """With MYSQL_SSL_CA set, the dedicated grants-read connection goes through
+    connect_mysql with the pool's own ssl context (same object, not rebuilt)."""
+    monkeypatch.setattr(settings, "mysql_ssl_ca", ca_file)
+    store, pool_kwargs = await _run_store_with(monkeypatch, tls=True)
+    recorded = {}
+
+    class _Stop(Exception):
+        pass
+
+    async def recording_connect(**kwargs):
+        recorded.update(kwargs)
+        raise _Stop
+
+    monkeypatch.setattr("src.mysql_tls.connect_mysql", recording_connect)
+    with pytest.raises(_Stop):
+        await store.list_active_external_grants()
+    assert recorded["ssl"] is pool_kwargs["ssl"]
+    assert recorded["ssl"].verify_mode == ssl.CERT_REQUIRED and recorded["ssl"].check_hostname
+    assert recorded["autocommit"] is True
+    assert recorded["connect_timeout"] == settings.external_grants_read_timeout_seconds
+    for key in ("host", "port", "user", "password", "db"):
+        assert recorded[key] == pool_kwargs[key]
+
+
+async def test_grant_read_refuses_a_server_without_tls_before_auth(monkeypatch, ca_file, fake_server):
+    """Wire level: with MYSQL_SSL_CA set, a server that doesn't offer TLS gets
+    nothing from the grants read (a TLSRequiredConnection), and auth's refresh
+    fails closed for DB grants."""
+    from src import auth
+
+    monkeypatch.setattr(settings, "mysql_ssl_ca", ca_file)
+    store, _ = await _run_store_with(monkeypatch, tls=True)
+    with pytest.raises(MySQLTLSError, match="did not offer TLS"):
+        await store.list_active_external_grants()
+    assert bytes(fake_server["writers"][0].written) == b""
+
+    monkeypatch.setattr(settings, "user_store_backend", "mysql")
+    monkeypatch.setattr(auth, "_mysql_user_store", store)
+    auth.invalidate_external_grants()
+    await auth.refresh_external_grants()
+    assert not auth.has_external_grant("collaborator@example.com")
+    assert auth._external_grants_next_attempt > 0  # backing off after the refusal
+    assert all(bytes(w.written) == b"" for w in fake_server["writers"])
+
+
+async def test_grant_read_without_tls_uses_unchanged_plain_kwargs(monkeypatch):
+    monkeypatch.setattr(settings, "mysql_ssl_ca", "")
+    store, pool_kwargs = await _run_store_with(monkeypatch, tls=False)
+    recorded = {}
+
+    class _Stop(Exception):
+        pass
+
+    async def fake_connect(**kwargs):
+        recorded.update(kwargs)
+        raise _Stop
+
+    monkeypatch.setattr(aiomysql, "connect", fake_connect)
+    with pytest.raises(_Stop):
+        await store.list_active_external_grants()
+    assert "ssl" not in recorded
+    expected = {k: pool_kwargs[k] for k in ("host", "port", "user", "password", "db")}
+    assert recorded == {**expected, "autocommit": True,
+                        "connect_timeout": settings.external_grants_read_timeout_seconds}
