@@ -47,6 +47,8 @@ logger = logging.getLogger(__name__)
 _ephemeral_secret: Optional[str] = None
 _redis_client = None
 
+OVERRIDE_ALLOWED_PROVIDERS = frozenset({"google", "dev", "api_key"})
+
 GOOGLE_AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
 GOOGLE_USERINFO_ENDPOINT = "https://openidconnect.googleapis.com/v1/userinfo"
@@ -673,7 +675,9 @@ def is_email_allowed(email: str, provider: Optional[str] = None) -> Tuple[bool, 
     if normally_allowed:
         return True, "Authorized"
     if clean_email in settings.additional_allowed_emails_list:
-        if provider in {"google", "dev", "api_key"}:
+        if provider in OVERRIDE_ALLOWED_PROVIDERS and (
+            provider != "dev" or settings.dev_login_enabled or settings.agcg_dev_mode
+        ):
             return True, "Authorized"
         return False, "This account may only sign in with Google."
 

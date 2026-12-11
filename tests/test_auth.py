@@ -94,9 +94,9 @@ def test_additional_allowed_emails_override(monkeypatch):
     assert not is_email_allowed("invalid-email")[0]
 
 
-
 @pytest.mark.parametrize("provider", ["google", "dev", "saml", "keycloak", None])
 def test_provider_restriction_preserves_normal_allowlists(monkeypatch, provider):
+    monkeypatch.setattr(settings, "dev_login_enabled", True)
     monkeypatch.setattr(settings, "allowed_email_domains", "mskcc.org")
     monkeypatch.setattr(settings, "allowed_emails", "curator@mskcc.org")
     monkeypatch.setattr(settings, "additional_allowed_emails", "curator@mskcc.org,collaborator@example.com")
@@ -107,6 +107,7 @@ def test_provider_restriction_preserves_normal_allowlists(monkeypatch, provider)
 @pytest.mark.parametrize("provider", ["google", "dev", "saml", "keycloak", None])
 @pytest.mark.parametrize("email", ["collaborator@example.com", "curator@mskcc.org"])
 def test_session_recheck_uses_signed_provider(monkeypatch, provider, email):
+    monkeypatch.setattr(settings, "dev_login_enabled", True)
     monkeypatch.setattr(settings, "auth_secret_key", "session-provider-secret")
     monkeypatch.setattr(settings, "allowed_email_domains", "mskcc.org")
     monkeypatch.setattr(settings, "allowed_emails", "")
@@ -120,6 +121,23 @@ def test_session_recheck_uses_signed_provider(monkeypatch, provider, email):
         signature = hmac.new(b"session-provider-secret", encoded.encode(), hashlib.sha256).digest()
         token = encoded + "." + base64.urlsafe_b64encode(signature).decode().rstrip("=")
     assert (decode_session_token(token) is not None) == (email.endswith("@mskcc.org") or provider in {"google", "dev"})
+
+
+def test_additional_dev_session_expires_when_dev_login_disabled(monkeypatch):
+    monkeypatch.setattr(settings, "auth_secret_key", "session-provider-secret")
+    monkeypatch.setattr(settings, "allowed_email_domains", "mskcc.org")
+    monkeypatch.setattr(settings, "allowed_emails", "")
+    monkeypatch.setattr(settings, "additional_allowed_emails", "collaborator@example.com")
+    monkeypatch.setattr(settings, "agcg_dev_mode", False)
+    monkeypatch.setattr(settings, "dev_login_enabled", True)
+    token = create_session_token(AuthenticatedUser(
+        email="collaborator@example.com", name="Collaborator", domain="example.com", provider="dev"
+    ))
+    assert decode_session_token(token) is not None
+    monkeypatch.setattr(settings, "dev_login_enabled", False)
+    assert decode_session_token(token) is None
+    monkeypatch.setattr(settings, "agcg_dev_mode", True)
+    assert decode_session_token(token) is not None
 
 
 def test_session_token_lifecycle(monkeypatch):
@@ -258,7 +276,6 @@ def test_dev_login_allowed_and_blocked(monkeypatch):
     assert "@mskcc.org" in resp_blocked.text
 
 
-
 def test_additional_email_dev_login_and_session(monkeypatch):
     monkeypatch.setattr(settings, "auth_enabled", True)
     monkeypatch.setattr(settings, "dev_login_enabled", True)
@@ -311,7 +328,6 @@ def test_protected_routes_enforce_auth_when_enabled(monkeypatch):
         headers={"Authorization": f"Bearer {token}"},
     )
     assert resp3.status_code == 404
-
 
 
 @pytest.mark.parametrize("provider", ["google", "keycloak"])
@@ -633,7 +649,7 @@ def test_saml_acs_rejections(monkeypatch):
     assert "MSK-OncoKB-Curators" in resp_group.text
 
 
-def test_additional_email_does_not_bypass_saml_groups(monkeypatch):
+def test_saml_refuses_additional_only_email(monkeypatch):
     monkeypatch.setattr(settings, "auth_enabled", True)
     monkeypatch.setattr(settings, "saml_enabled", True)
     monkeypatch.setattr(settings, "allowed_email_domains", "mskcc.org")
@@ -1085,6 +1101,5 @@ def test_parse_keycloak_user(monkeypatch):
     with pytest.raises(HTTPException) as exc_info:
         parse_keycloak_user({}, {"name": "No Email"})
     assert exc_info.value.status_code == 400
-
 
 
