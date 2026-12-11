@@ -73,6 +73,19 @@ Similarly, when Claude's Tier 2 agentic retrieval emits several `search_pubmed`
 calls in one turn, they're dispatched concurrently rather than awaited one at a
 time.
 
+## Authentication and access
+
+`ALLOWED_EMAIL_DOMAINS` restricts access by domain, and `ALLOWED_EMAILS`, when
+set, further restricts access to listed emails in those domains. To admit
+individual external collaborators regardless of either restriction, set
+`ADDITIONAL_ALLOWED_EMAILS` to a comma-separated list such as
+`collaborator@example.com`. It is empty by default; matching is case-insensitive.
+These external users must sign in with Google (or dev login for local testing).
+Existing API keys do not record the creating provider; key creation requires an
+authenticated session, and key use rechecks the owner against the current lists.
+A previously issued key remains usable if its owner is later added to the
+override, regardless of which provider created that key.
+
 ## Third-Party API Keys (used by ACGC)
 
 These are keys for outside services that ACGC itself calls. To get a key for
@@ -161,8 +174,8 @@ ACGC API key instead of a browser session. (The [Third-Party API Keys](#third-pa
   listings and logs by their non-secret `id` and `name`. A lost key cannot be
   recovered — revoke it and create a new one.
 - A key stops working when it is revoked, when it expires (optional
-  `expires_in_days`, max `API_KEY_MAX_EXPIRES_IN_DAYS`), or when its owner no
-  longer passes `ALLOWED_EMAIL_DOMAINS` / `ALLOWED_EMAILS`.
+  `expires_in_days`, max `API_KEY_MAX_EXPIRES_IN_DAYS`), or when its owner
+  no longer passes the email access rules above.
 - Each key is limited to `API_KEY_RATE_LIMIT_PER_MINUTE` requests per minute
   (default 60, shared across workers via Redis; per-process in-memory fallback
   if Redis is unreachable). Over the limit you get `429` with `Retry-After`.

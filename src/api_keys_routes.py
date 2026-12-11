@@ -98,7 +98,7 @@ async def create_api_key(
             status_code=400,
             detail="API keys require AUTH_ENABLED=true; with auth disabled no key is needed.",
         )
-    allowed, reason = is_email_allowed(current_user.email)
+    allowed, reason = is_email_allowed(current_user.email, provider=current_user.provider)
     if not allowed:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=reason)
     if payload.expires_in_days is not None and payload.expires_in_days > settings.api_key_max_expires_in_days:

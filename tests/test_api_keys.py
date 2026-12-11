@@ -373,6 +373,27 @@ def test_disallowed_user_key_rejected(store, monkeypatch):
     assert TestClient(app).get(PROTECTED, headers=_bearer(created["key"])).status_code == 401
 
 
+def test_additional_email_allows_api_key_owner_recheck(store, monkeypatch):
+    created = _create_key(_session_client())
+    monkeypatch.setattr(settings, "allowed_email_domains", "example.com")
+    monkeypatch.setattr(settings, "allowed_emails", "other@example.com")
+    monkeypatch.setattr(settings, "additional_allowed_emails", " CURATOR@MSKCC.ORG ")
+    client = TestClient(app)
+    assert client.get(PROTECTED, headers=_bearer(created["key"])).status_code == 404
+    monkeypatch.setattr(settings, "additional_allowed_emails", "")
+    assert client.get(PROTECTED, headers=_bearer(created["key"])).status_code == 401
+
+
+def test_additional_google_session_can_create_and_use_key(store, monkeypatch):
+    monkeypatch.setattr(settings, "allowed_email_domains", "mskcc.org")
+    monkeypatch.setattr(settings, "additional_allowed_emails", "collaborator@example.com")
+    client = _session_client("collaborator@example.com")
+    created = _create_key(client)
+    assert TestClient(app).get(PROTECTED, headers=_bearer(created["key"])).status_code == 404
+    monkeypatch.setattr(settings, "additional_allowed_emails", "")
+    assert TestClient(app).get(PROTECTED, headers=_bearer(created["key"])).status_code == 401
+
+
 def test_api_key_caller_cannot_create_keys(store):
     key = _create_key(_session_client())["key"]
     resp = TestClient(app).post("/v1/api-keys", json={"name": "minted"}, headers=_bearer(key))
