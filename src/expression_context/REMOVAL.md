@@ -24,7 +24,11 @@ own removal notes in that directory.
    including its shipped Ensembl → HGNC table `ensembl_hgnc.tsv.gz`,
    the page's "Samples" tab and `/v1/expression-context/samples*`) and their
    analysis (`src/expression_context/sample_analysis/`; then also drop `numpy`
-   from `pyproject.toml`, which nothing else uses).
+   from `pyproject.toml`, which nothing else uses), and the report page
+   (`src/expression_context/sample_report/`, with its fonts, its static files,
+   `/expression-context/samples/{id}/report` and
+   `/v1/expression-context/samples/{id}/report.{svg,pdf,png}`; then also drop
+   `typst` from `pyproject.toml`).
    This includes `dmt_adc_index.json`, its read-only loader, and the page's
    DMT index and alteration-PMID controls. Also remove the standalone
    scripts: `git rm scripts/generate_dmt_adc_index.py scripts/expression_context_batch.py`.
@@ -34,7 +38,8 @@ own removal notes in that directory.
 3. **Delete the tests and their fixtures**:
    ```sh
    git rm tests/test_expression_context_*.py tests/expression_context_helpers.py
-   git rm tests/expression_context_analysis_helpers.py
+   git rm tests/expression_context_analysis_helpers.py tests/expression_context_report_helpers.py
+   git rm tests/frontend/test_expression_context_sample_report.js
    git rm tests/frontend/test_expression_context_page.js tests/frontend/test_expression_context_samples.js
    git rm -r tests/fixtures/expression_context/
    ```
@@ -44,7 +49,7 @@ own removal notes in that directory.
    `..._tumor_gate.py`, `..._web.py`; the fixtures folder includes the
    method-m3 set in `tests/fixtures/expression_context/m3/`.)
 4. **Delete the design docs** (optional):
-   `git rm docs/expression-context.md docs/rna-sample-analysis.md`
+   `git rm docs/expression-context.md docs/rna-sample-analysis.md docs/sample-report.md`
 5. **Drop the tables** (they only exist where the flag was ever enabled; the
    single-loader lease lives in a column of `expression_context_state`, and
    verdicts of the retired v1 literature gate are just rows of
@@ -93,7 +98,8 @@ the two `src/main.py` lines.
 Nothing else references the module: `src/config.py` has no
 `expression_context` fields, ACGC's own UI (`src/static/`) has no link to the
 page (the "Expression stats" tab is injected by the module at runtime), no
-existing table was altered, and no dependency was added to `pyproject.toml`.
+existing table was altered, and `numpy` and `typst` are the only dependencies
+it added to `pyproject.toml`.
 The guard tests in `tests/test_expression_context_boundary.py` enforce this
 while the module exists.
 

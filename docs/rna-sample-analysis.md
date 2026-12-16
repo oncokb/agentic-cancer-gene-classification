@@ -3,7 +3,7 @@
 `src/expression_context/sample_analysis/` turns an uploaded sample run (gene-level TPM and a
 declared cancer type) into one versioned JSON result: where the sample sits among the TCGA
 cohorts, how unusual each gene is, what its lineage markers show, and at most 15 ranked
-genes. It produces data only; nothing renders it yet. Uploading is described in
+genes. It produces data only; [the report](sample-report.md) draws it. Uploading is described in
 `expression-context.md`, the reference in `expression_stats/docs/sample-reference.md`, targets and
 markers in `rna-adc-knowledge.md`.
 
