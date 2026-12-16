@@ -450,7 +450,7 @@ def _label(names: Optional[Sequence[str]], index: int) -> str:
 def _id_types(col: _Column, name: Optional[str], headerless: bool) -> List[str]:
     """Identifier types a column's values have the shape of."""
     types = []
-    if col.symbol >= 0.9 and col.unique >= 0.5:
+    if col.symbol >= 0.9 and (col.unique >= 0.5 or _header_tier(name, "symbol") > 0):
         types.append("symbol")
     if col.ensembl >= 0.9:
         types.append("ensembl")
@@ -759,6 +759,8 @@ def parse_expression_file(
     data_prefix = prefix[1:] if has_header else prefix
     sample_columns = [i for i, name in enumerate(names_for_layout or [])
                       if _header_key(name) in {"sample_id", "sampleid", "sample", "sample_name"}]
+    if any(i in {layout.gene.index, layout.value.index} for i in sample_columns):
+        raise _reject("The sample column cannot be the gene or value column.", **fields)
     if len(sample_columns) > 1:
         raise _reject("Multiple labelled sample columns; provide one.", **fields)
     selected_sample = None

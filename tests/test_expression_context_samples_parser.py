@@ -956,3 +956,10 @@ def test_long_samples_are_selected(ordered, header):
         sample_id="P-0000002-T01-TG1", **kwargs))
     assert "blank sample ID" in rejected(table([("", "GENE0", 1), rows[0]],
                                                header=(header, "HUGO_SYMBOL", "TPM")), **kwargs)
+
+
+def test_many_samples_per_gene_are_not_mistaken_for_non_gene_column():
+    rows = [(f"P-{i:07d}-T01-IM1", gene, 100) for gene in symbols(12) for i in range(20)]
+    result = parse(table(rows, header=("SAMPLE_ID", "HUGO_SYMBOL", "TPM")),
+                   sample_id="P-0000000-T01-IM1", min_genes=1, min_mapped_genes=1)
+    assert len(result.values) == 12

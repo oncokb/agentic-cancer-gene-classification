@@ -206,7 +206,7 @@ positions and field names only, never ids, genes or values. Genes shown but not 
 Long expression tables may use tab-separated `SAMPLE_ID`, `HUGO_SYMBOL`, and
 `TPM` columns. For uploads containing multiple samples, enter the matching
 `SAMPLE_ID` on the form; only its rows are used. A single sample whose ID
- differs from the form produces a warning so its RNA/DNA pairing can be checked.
+differs from the form produces a warning so its RNA/DNA pairing can be checked.
 The upload size limit remains 50 MB.
 
 For a larger cohort, extract all needed samples in one streaming pass:
@@ -217,7 +217,7 @@ python -m src.expression_context.sample_runs.extract_cohort expression.tsv.gz cl
 
 Inputs may be plain TSV or gzip compressed. IDs may be clinical `SAMPLE_ID` or
 `SAMPLE_DISPLAY_NAME`. The existing output directory must be outside a Git work
- tree. Each output is private to its owner and existing files are never replaced.
+tree. Each output is private to its owner and existing files are never replaced.
 The command prints the cancer type and OncoTree code (or `blank`) and warns if
 patient identifiers suggest the RNA/DNA pairing needs checking. Review those
 warnings, then upload each extracted TSV and enter its sample ID and the printed
