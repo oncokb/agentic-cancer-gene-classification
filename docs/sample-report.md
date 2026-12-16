@@ -16,7 +16,7 @@ anyone else gets 404), and exists only where sample uploads are enabled.
 | `GET /expression-context/samples/{run_id}/report` | The page. While the analysis is waiting or running it says so and reloads itself; after a failure it says why and offers a re-run. |
 | `GET /v1/expression-context/samples/{run_id}/report.svg` | The report as SVG, the source of the other two. |
 | `GET /v1/expression-context/samples/{run_id}/report.pdf` | One continuous page, with selectable text. |
-| `GET /v1/expression-context/samples/{run_id}/report.png` | Twice the SVG's size (less for a very long report). |
+| `GET /v1/expression-context/samples/{run_id}/report.png` | 1.5 times the SVG's size (less for a very long report). |
 
 Everything is `no-store`. Files are named by run id; the sample ID is only
 inside the document. A download without a result is `409` with `{code, message}`;
@@ -42,6 +42,13 @@ The report computes no science. Every number is a stored one, except:
 Individual tumors are drawn for the bundle's panel genes only. Other genes have
 a box from stored quantiles, and their panel says so.
 
+### Lineage credit
+
+A gene's `l` is 1 when it belongs to the called lineage, 0.5 when only to the
+runner-up, else 0. A runner-up gets credit from any score above 0, however far
+below a call, so each such gene's panel and table row name the program, its role
+and its score. All of it is stored in the result.
+
 ### Adding DNA (IMPACT) findings
 
 Sections are functions listed in `SECTIONS` in `build.py`; each gets the
@@ -57,9 +64,13 @@ external reference.
 
 [Typst](https://typst.app) (Apache-2.0, a self-contained wheel) converts it. It
 needs no browser, system library or network. Each conversion is a separate
-process with a 60 s limit, CPU and memory caps on Linux, and a size cap; two
-reports are made at a time and eight wait, per app process. The SVG is piped in
+process with a 60 s limit, CPU and memory caps on Linux, and a size cap; one
+report is made at a time and eight wait, per app process. The SVG is piped in
 and nothing is written to disk.
+
+A PNG of a report on the full reference costs about 5 s of CPU and 240 MB, a PDF
+about 1 s and 55 MB (medians and peaks of ten runs on a busy laptop, in the
+Docker image). `PNG_SCALE` and `CONCURRENCY` in `convert.py` set the trade-off.
 
 The font is [Inter](https://rsms.me/inter/) 4.1 (SIL Open Font License 1.1, text
 in `fonts/LICENSE.txt`), cut down to Latin, Greek and the symbols used.

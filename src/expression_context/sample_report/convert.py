@@ -17,11 +17,11 @@ from typing import AsyncIterator, Literal
 WORKER = Path(__file__).with_name("convert_worker.py")
 SVG_WIDTH = 1224  # px, drawn 612 pt wide: 144 ppi is one pixel per SVG unit
 BASE_PPI = 144
-PNG_SCALE = 2.0
+PNG_SCALE = 1.5  # CPU time grows with the pixels; small text is still legible
 MAX_PNG_PIXELS = 40_000_000
 MAX_SVG_BYTES = 8 * 1024 * 1024
 TIMEOUT_SECONDS = 60.0
-CONCURRENCY = 2
+CONCURRENCY = 1
 MAX_WAITING = 8
 
 
@@ -54,7 +54,7 @@ class Limiter:
 
 
 def png_scale(height: float) -> float:
-    """Twice the SVG's size, or less for a report too tall for the pixel limit."""
+    """``PNG_SCALE`` times the SVG's size, or less for a report too tall for the pixel limit."""
     return min(PNG_SCALE, math.sqrt(MAX_PNG_PIXELS / (SVG_WIDTH * height)))
 
 

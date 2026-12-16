@@ -548,16 +548,23 @@ def _strip(svg: Svg, row: _Row, scale: Callable[[float], float], y: float, half:
         svg.line(median, y - half, median, y + half, INK, 2)
 
 
-CARD_HEAD, ROW, CARD_AXIS, CARD_FOOT = 58, 36, 22, 22
+CARD_HEAD, ROW, CARD_AXIS, CARD_FOOT, CARD_LINK = 58, 36, 22, 22, 15
+
+
+def _card_links(context: _Context, candidate: Candidate) -> List[str]:
+    return [line for link in words.lineage_links(candidate, context.result)
+            for line in wrap(link, HALF - 28, 11)]
 
 
 def _only_quantiles(rows: Sequence[_Row]) -> bool:
     return any(row.box for row in rows) and not any(row.dots for row in rows)
 
 
-def _card_height(rows: Sequence[_Row], candidate: Candidate) -> float:
+def _card_height(context: _Context, rows: Sequence[_Row], candidate: Candidate) -> float:
     notes = candidate.low or candidate.expression.status != "measured" or _only_quantiles(rows)
-    return CARD_HEAD + ROW * len(rows) + CARD_AXIS + (CARD_FOOT if notes else 0)
+    links = len(_card_links(context, candidate))
+    return (CARD_HEAD + ROW * len(rows) + CARD_AXIS + (CARD_LINK * links + 4 if links else 0)
+            + (CARD_FOOT if notes else 0))
 
 
 def _gene_card(svg: Svg, context: _Context, candidate: Candidate, rows: List[_Row], x: float,
@@ -567,7 +574,8 @@ def _gene_card(svg: Svg, context: _Context, candidate: Candidate, rows: List[_Ro
     kicker = f"{words.SECTIONS[candidate.section]} · no. {candidate.rank}"
     state = (f"{words.tpm(gene.tpm)} TPM, {words.percentile_phrase(candidate)}" if measured
              else words.ABSENT[gene.status])
-    with svg.panel(x, y, HALF, height, candidate.symbol, f"{kicker}. {state}."):
+    links = words.lineage_links(candidate, context.result)
+    with svg.panel(x, y, HALF, height, candidate.symbol, ". ".join([kicker, state, *links]) + "."):
         svg.rect(x, y, HALF, height, "#fff", stroke=BORDER, radius=4)
         svg.text(x + 14, y + 20, kicker.upper(), 10, style="semibold", fill=KICKER)
         symbol, size = fit(candidate.symbol, 230, 22, "italic", 11)
@@ -617,6 +625,9 @@ def _gene_card(svg: Svg, context: _Context, candidate: Candidate, rows: List[_Ro
             for i in range(len(rows)):
                 svg.diamond(scale(gene.x), top + ROW * (i + 0.5), 6, SAMPLE)
         foot = bottom + 32
+        if links:
+            foot = svg.lines(x + 14, foot, _card_links(context, candidate), 11, CARD_LINK,
+                             fill=SOFT) + 4
         if candidate.low:
             low = words.low_note(candidate, context.result)
             w = width(low, 11, "semibold") + 14
@@ -668,7 +679,7 @@ def _genes(svg: Svg, context: _Context, y: float) -> float:
         y += 30
         for start in range(0, len(genes), 2):
             pair = [(c, _gene_rows(context, c)) for c in genes[start:start + 2]]
-            height = max(_card_height(rows, c) for c, rows in pair)
+            height = max(_card_height(context, rows, c) for c, rows in pair)
             for i, (candidate, rows) in enumerate(pair):
                 _gene_card(svg, context, candidate, rows, MARGIN + i * (HALF + GAP), y, height)
             y += height + 12
@@ -852,7 +863,7 @@ COLUMNS = (
 )
 
 
-def _cells(candidate: Candidate) -> List[List[Tuple[str, str]]]:
+def _cells(context: _Context, candidate: Candidate) -> List[List[Tuple[str, str]]]:
     """Per column, (text, style) lines before wrapping."""
     gene = candidate.expression
 
@@ -877,7 +888,8 @@ def _cells(candidate: Candidate) -> List[List[Tuple[str, str]]]:
         [("–" if candidate.s is None else f"{candidate.s:.2f}", "semibold")],
         adcs,
         [(line, "regular") for line in others],
-        [(candidate.reason.replace(">=", "≥"), "regular")],
+        [(candidate.reason.replace(">=", "≥"), "regular"),
+         *((link, "semibold") for link in words.lineage_links(candidate, context.result))],
     ]
 
 
@@ -889,7 +901,7 @@ def _table(svg: Svg, context: _Context, y: float) -> float:
     y = _heading(
         svg, y, "Section 4", "Top targets",
         f"The order within each group follows the score S, from 0 to 1: {formula}. o: how unusually "
-        "high the gene is. a: how far its ADCs have come. l: link to the lineage that stands out. "
+        f"high the gene is. a: how far its ADCs have come. l: {words.lineage_credit(context.result)}. "
         "e: whether it is expressed at all. Percentile: declared cohort | all cohorts. \u201cApproved\u201d "
         "before a drug name means approved for some use, not necessarily for this cancer type.")
     if not shown:
@@ -901,7 +913,7 @@ def _table(svg: Svg, context: _Context, y: float) -> float:
     for candidate in shown:
         wrapped = [[(line, style) for text, style in cell
                     for line in wrap(text, w - 2 * pad, size, style)]
-                   for cell, (_, w) in zip(_cells(candidate), COLUMNS, strict=True)]
+                   for cell, (_, w) in zip(_cells(context, candidate), COLUMNS, strict=True)]
         rows.append((wrapped, 14 + leading * max(len(cell) for cell in wrapped)))
     height = 28 + sum(h for _, h in rows)
     with svg.panel(MARGIN, top, CONTENT, height, "Top targets",
@@ -944,7 +956,8 @@ def _methods(svg: Svg, context: _Context, y: float) -> float:
         f"lineage {weights['lineage']:g}. ADC status counts "
         + ", ".join(f"{tiers[tier.value]:g} ({words.TIERS[tier].removeprefix('ADC ').lower()})"
                     for tier in words.TIERS if tier.value in tiers).replace("no adc", "no ADC")
-        + f". Expression counts half at {config['expression_midpoint_tpm']:g} TPM.",
+        + f". Lineage counts {words.lineage_credit(result)}; a runner-up needs a score above 0. "
+        f"Expression counts half at {config['expression_midpoint_tpm']:g} TPM.",
         "ADC and drug status come from the curated knowledge base named below and may be out of date.",
     ]
     sources = [

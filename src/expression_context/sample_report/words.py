@@ -26,8 +26,8 @@ SECTIONS = {
 SECTION_NOTES = {
     "fixed": "Standard ADC targets for the declared cancer type. Always shown, even when low or "
              "not measured.",
-    "lineage": "Genes with an ADC that are markers or targets of the called lineage (or its "
-               "runner-up).",
+    "lineage": "Genes with an ADC that are markers or targets of the called lineage or, for half "
+               "the credit, of the runner-up.",
     "actionable_outlier": "Genes with an ADC that are unusually high for the declared cancer type.",
 }
 TIERS = {
@@ -290,6 +290,27 @@ def program_sentence(result: AnalysisResult) -> str:
     if program.reason in ("too_few_markers", "no_groups"):
         return f"The expressed program could not be assessed: {why}."
     return f"Compared with all reference cohorts, no single program leads: {why}."
+
+
+def lineage_links(candidate: Candidate, result: AnalysisResult) -> List[str]:
+    """Which programs earn the gene its lineage credit, with their scores: a
+    runner-up is credited even when it scores far below what a call needs."""
+    roles = {result.lineage.runner_up: "Runner-up lineage", result.lineage.call: "Called lineage"}
+    links = []
+    for name in candidate.lineage_groups:
+        group = _group(result.lineage.groups, name)
+        value = score(group.score if group else None)
+        links.append(f"{roles.get(name, 'Lineage')}: {name} "
+                     f"({value if value == 'no score' else 'score ' + value})")
+    return links
+
+
+def lineage_credit(result: AnalysisResult) -> str:
+    """What the score's lineage part means, for the result at hand."""
+    called, runner_up = (f"{result.config[key]:g}" for key in ("lineage_called", "lineage_runner_up"))
+    text = (f"{called} for a gene of the called lineage, {runner_up} for one of the runner-up only, "
+            "otherwise 0")
+    return text if result.lineage.call else f"{text}; no lineage was called here, so it is 0 for all"
 
 
 # ----------------------------------------------------------------------- genes

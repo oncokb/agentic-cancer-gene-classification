@@ -42,6 +42,11 @@ def visible(report) -> str:
     return "\n".join(t.text for t in tree(report).iter(f"{NS}text"))
 
 
+def panel_text(report, title) -> str:
+    panel = next(g for g in tree(report).iter(f"{NS}g") if g.findtext(f"{NS}title") == title)
+    return " ".join(" ".join(t.text for t in panel.iter(f"{NS}text")).split())
+
+
 def flat(report) -> str:
     """The visible text with line breaks undone."""
     return " ".join(visible(report).split())
@@ -240,6 +245,71 @@ def test_headline_gene_is_the_best_score_not_the_first_standard_target():
     first = next(c for c in result.candidates if c.rank == 1)
     top = words.top_candidate(result)
     assert top.s > first.s and first.low and top.symbol in ("DLL3", "SEZ6")
+    assert top.rank != 1
+    tile = panel_text(draw("concordant"), "Highest-scoring gene")
+    assert tile.startswith(f"HIGHEST-SCORING GENE {top.symbol} ")
+    assert f"Lineage target, no. {top.rank} in this report." in tile and first.symbol not in tile
+
+
+def lineage_case():
+    """A called program at +3.00 beside a weak runner-up (+0.34). AXL is a target
+    of the runner-up, DLL3 of the call, CD276 of both."""
+    result = cases()["discordant"][0].model_copy(deep=True)
+    lineage = result.lineage
+    weak = next(g for g in lineage.groups if g.name.startswith("Mesenchymal"))
+    weak.score, lineage.runner_up, lineage.runner_up_credited = 0.34, weak.name, True
+    genes = {c.symbol: c for c in result.candidates}
+    for symbol in ("DLL3", "AXL", "CD276"):
+        groups = {"DLL3": [lineage.call], "AXL": [weak.name], "CD276": [lineage.call, weak.name]}
+        genes[symbol].lineage_groups = groups[symbol]
+        genes[symbol].l = 0.5 if symbol == "AXL" else 1.0
+    for candidate in result.candidates:
+        if candidate.symbol not in ("DLL3", "AXL", "CD276"):
+            candidate.lineage_groups, candidate.l = [], 0.0
+    genes["AXL"].section, genes["AXL"].rank = "lineage", 8
+    return result
+
+
+def test_lineage_credit_names_its_program_and_role():
+    result = lineage_case()
+    report = render_svg(result, INFO, bundle())
+    called = "Called lineage: Neuroendocrine (score +3.00)"
+    weak = "Runner-up lineage: Mesenchymal / EMT / stromal (score +0.34)"
+    expected = {"DLL3": [called], "AXL": [weak], "CD276": [called, weak]}
+    table = panel_text(report, "Top targets")
+    for symbol, links in expected.items():
+        card = panel_text(report, symbol)
+        for link in (called, weak):
+            assert (link in card) is (link in links), (symbol, link)
+    # The table's cells wrap, and its rows are read in column order.
+    assert table.count(called) == 2 and table.count(weak) == 2
+    assert "Called lineage" not in panel_text(report, "NECTIN4")
+    text = flat(report)
+    assert ("l: 1 for a gene of the called lineage, 0.5 for one of the runner-up only, "
+            "otherwise 0. e:") in text
+    assert "lineage that stands out. e:" not in text
+
+
+def test_no_called_lineage_credits_no_gene():
+    result = cases()["ambiguous"][0]
+    assert result.lineage.call is None and result.lineage.runner_up
+    assert not any(c.l or c.lineage_groups for c in result.candidates)
+    text = flat(draw("ambiguous"))
+    assert "Called lineage:" not in text and "Runner-up lineage:" not in text
+    assert "otherwise 0; no lineage was called here, so it is 0 for all. e:" in text
+
+
+@pytest.mark.parametrize("name", CASES)
+def test_shown_lineage_credit_matches_the_stored_groups(name):
+    """The role the report states is the one the analysis gave credit for."""
+    result = cases()[name][0]
+    for candidate in result.candidates:
+        links = words.lineage_links(candidate, result)
+        if candidate.section == "lineage" and name != "crowded":  # its sections are made up
+            assert links
+        credit = (1.0 if any(link.startswith("Called") for link in links) else
+                  0.5 if any(link.startswith("Runner-up") for link in links) else 0.0)
+        assert candidate.l == credit
 
 
 def test_missing_genes_are_not_zero():
@@ -322,8 +392,8 @@ async def test_pdf_and_png(tmp_path):
     png = await convert.convert(report.svg, "png", report.height)
     assert png.startswith(b"\x89PNG\r\n\x1a\n")
     w, h = struct.unpack(">II", png[16:24])
-    assert w == pytest.approx(2 * build.WIDTH, abs=2)
-    assert h == pytest.approx(2 * report.height, abs=2)
+    assert w == pytest.approx(1.5 * build.WIDTH, abs=2)
+    assert h == pytest.approx(1.5 * report.height, abs=2)
     if shutil.which("pdftotext"):
         (tmp_path / "r.pdf").write_bytes(pdf)
         text = subprocess.run(["pdftotext", str(tmp_path / "r.pdf"), "-"], capture_output=True,
@@ -332,7 +402,7 @@ async def test_pdf_and_png(tmp_path):
 
 
 def test_png_pixels_are_bounded():
-    assert convert.png_scale(4000) == 2
+    assert convert.png_scale(4000) == 1.5
     scale = convert.png_scale(200_000)
     assert convert.SVG_WIDTH * 200_000 * scale ** 2 <= convert.MAX_PNG_PIXELS * 1.001
 
