@@ -963,3 +963,67 @@ def test_many_samples_per_gene_are_not_mistaken_for_non_gene_column():
     result = parse(table(rows, header=("SAMPLE_ID", "HUGO_SYMBOL", "TPM")),
                    sample_id="P-0000000-T01-IM1", min_genes=1, min_mapped_genes=1)
     assert len(result.values) == 12
+
+
+@pytest.mark.parametrize("header", ["Tumor_Sample_Barcode", "SAMPLE_DISPLAY_NAME",
+                                    "sample_barcode", "specimen_id"])
+def test_additional_sample_aliases_select_rows(header):
+    rows = [(f"P-{i:07d}-T01-IM1", gene, 100 * (i + 1))
+            for gene in symbols(20) for i in range(2)]
+    result = parse(table(rows, header=(header, "HUGO_SYMBOL", "TPM")),
+                   sample_id="P-0000000-T01-IM1", min_genes=1, min_mapped_genes=1)
+    assert result.values == {gene: 100 for gene in symbols(20)}
+
+
+@pytest.mark.parametrize("header", ["PATIENT_ID", "specimen", None])
+def test_unlabelled_multiple_samples_are_rejected(header):
+    rows = [(f"P-{i:07d}-T01-IM1", gene, 100 * (i + 1))
+            for gene in symbols(20) for i in range(2)]
+    names = (header, "HUGO_SYMBOL", "TPM") if header else None
+    message = rejected(table(rows, header=names), min_genes=1, min_mapped_genes=1)
+    assert "appears to hold several samples" in message
+    assert "P-0000000" not in message
+
+
+def test_repeated_genes_without_other_columns_are_rejected():
+    rows = [(gene, value) for gene in symbols(20) for value in (100, 200)]
+    assert "appears to hold several samples" in rejected(
+        table(rows, header=("gene", "TPM")), min_genes=1, min_mapped_genes=1)
+
+
+def test_selected_sample_with_another_splitting_column_is_rejected():
+    rows = [("P-0000000-T01-IM1", f"P-{i:07d}-T01-IM1", gene, 100)
+            for gene in symbols(20) for i in range(2)]
+    assert "appears to hold several samples" in rejected(
+        table(rows, header=("SAMPLE_ID", "specimen", "HUGO_SYMBOL", "TPM")),
+        sample_id="P-0000000-T01-IM1", min_genes=1, min_mapped_genes=1)
+
+
+@pytest.mark.parametrize("kind", ["transcript", "few", "strand", "biotype"])
+def test_non_sample_duplicates_remain_accepted(kind):
+    rows = []
+    for i, gene in enumerate(symbols(20)):
+        count = 2 if kind != "few" or i < 2 else 1
+        for j in range(count):
+            extra = f"TX{i}_{j}" if kind == "transcript" else ("plus" if i < 16 else "minus")
+            rows.append((gene, 100, extra))
+    result = parse(table(rows, header=("gene", "TPM", kind)), min_genes=1, min_mapped_genes=1)
+    assert result.values == {gene: (200 if kind != "few" or i < 2 else 100)
+                             for i, gene in enumerate(symbols(20))}
+
+
+@pytest.mark.parametrize("label", ["sample", "sample_name"])
+@pytest.mark.parametrize("override", [None, "2"])
+def test_numeric_sample_label_is_value_column(label, override):
+    rows = [(gene, 100) for gene in symbols(20)]
+    result = parse(table(rows, header=("gene", label)), value_column=override,
+                   min_genes=1, min_mapped_genes=1)
+    assert result.values == dict(rows)
+    assert "value_column_not_tpm" in codes(result)
+
+
+def test_tpm_column_wins_over_numeric_sample_label():
+    rows = [(gene, 7, 100) for gene in symbols(20)]
+    result = parse(table(rows, header=("gene", "sample", "TPM")), sample_id="7",
+                   min_genes=1, min_mapped_genes=1)
+    assert result.values == {gene: 100 for gene in symbols(20)}

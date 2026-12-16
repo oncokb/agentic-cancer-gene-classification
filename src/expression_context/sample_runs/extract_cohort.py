@@ -103,7 +103,7 @@ def main():
     args = parser.parse_args()
     try:
         extract(args.expression, args.clinical, args.sample_ids, args.output)
-    except (OSError, ValueError, csv.Error) as exc:
+    except (OSError, EOFError, ValueError, csv.Error) as exc:
         print(f"Extraction failed: {exc}", file=sys.stderr)
         return 1
     return 0

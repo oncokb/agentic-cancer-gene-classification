@@ -757,8 +757,13 @@ def parse_expression_file(
         for i, name in enumerate(names_for_layout or [""] * width)
     ]
     data_prefix = prefix[1:] if has_header else prefix
-    sample_columns = [i for i, name in enumerate(names_for_layout or [])
-                      if _header_key(name) in {"sample_id", "sampleid", "sample", "sample_name"}]
+    sample_columns = [
+        i for i, name in enumerate(names_for_layout or [])
+        if i != layout.value.index and _header_key(name) in {
+            "sample_id", "sampleid", "sample", "sample_name", "sample_display_name",
+            "tumor_sample_barcode", "sample_barcode", "specimen_id",
+        }
+    ]
     if any(i in {layout.gene.index, layout.value.index} for i in sample_columns):
         raise _reject("The sample column cannot be the gene or value column.", **fields)
     if len(sample_columns) > 1:
@@ -824,6 +829,10 @@ def parse_expression_file(
 
     values: Dict[str, float] = {}
     duplicates = skipped = par_y = n_rows = 0
+    repeated_genes: set[str] = set()
+    other_columns = [i for i in range(width)
+                     if i not in {gene_col.index, value_col.index, sample_index}]
+    coverage: Dict[int, Dict[str, set[str]]] = {i: {} for i in other_columns}
     try:
         for line_no, row in chain(data_prefix, records):
             n_rows += 1
@@ -855,7 +864,10 @@ def parse_expression_file(
                 else:
                     skipped += 1
                 continue
+            for i in other_columns:
+                coverage[i].setdefault(row[i], set()).add(key)
             if key in values:
+                repeated_genes.add(key)
                 duplicates += 1
                 total_for_key = values[key] + value
                 if not math.isfinite(total_for_key):
@@ -874,6 +886,14 @@ def parse_expression_file(
     if n_errors:
         more = f" (and {n_errors - len(errors)} more)" if n_errors > len(errors) else ""
         raise _reject(*(errors[:-1] + [errors[-1] + more]), **fields)
+    if values and 2 * len(repeated_genes) >= len(values):
+        split = any(sum(2 * len(genes) >= len(values) for genes in groups.values()) >= 2
+                    for groups in coverage.values())
+        if split or (sample_index is None and not other_columns):
+            raise _reject(
+                "The file appears to hold several samples; label the sample column SAMPLE_ID "
+                "or upload one sample.", **fields
+            )
     if len(values) < min_genes:
         raise _reject(
             f"Only {len(values)} distinct genes; at least {min_genes} are required for a "
