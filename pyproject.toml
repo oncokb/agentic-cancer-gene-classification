@@ -25,8 +25,11 @@ dependencies = [
     "cryptography>=41.0.0",
     "redis>=5.0.0",
     "datadog>=0.55.0",
-    # Only src/expression_context/sample_analysis/ uses it.
+    # Only src/expression_context/sample_analysis/ and sample_report/ use it.
     "numpy>=1.26,<3",
+    # Only src/expression_context/sample_report/ uses it (SVG to PDF/PNG). Its
+    # output is checked by eye: re-render the report before raising the cap.
+    "typst>=0.15,<0.16",
 ]
 
 [project.optional-dependencies]

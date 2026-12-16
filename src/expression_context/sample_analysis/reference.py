@@ -42,7 +42,8 @@ REQUIRED: Dict[str, Tuple[str, ...]] = {
 # What stays in memory; everything else is checked and dropped.
 _KEEP: Dict[str, Tuple[str, ...]] = {
     "genome_stats.npz": ("genes", "cohorts", "n", "median", "mad", "quantile_levels", "quantiles"),
-    "panel.npz": ("genes", "gene_index", "cohorts", "quantile_levels", "quantiles"),
+    "panel.npz": ("genes", "gene_index", "cohorts", "quantile_levels", "quantiles",
+                  "sample_cohort_index", "values"),
     "projection.npz": MODEL_KEYS,
 }
 _VOLATILE = ("bundle_id", "generated_at", "timings")
@@ -255,6 +256,7 @@ class Reference:
         self._coarse = (stats["quantiles"], stats["quantile_levels"])
         self._fine = (panel["quantiles"], panel["quantile_levels"])
         self._fine_row = {int(row): i for i, row in enumerate(panel["gene_index"])}
+        self._samples = (panel["values"], panel["sample_cohort_index"])
 
     def has_cohort(self, cohort: str) -> bool:
         index = self._cohort_index.get(cohort)
@@ -265,19 +267,8 @@ class Reference:
         """``x`` against the given cohorts. One cohort: its stored median, MAD
         and quantiles. Several: a pool weighted by cohort size, approximated
         from their quantile grids (see ``_pool``)."""
-        row = self.gene_index[gene]
-        columns = [self._cohort_index[c] for c in cohorts if self.has_cohort(c)]
-        fine = self._fine_row.get(row)
-        if fine is None:
-            grid, levels = self._coarse[0][row, columns], self._coarse[1]
-        else:
-            grid, levels = self._fine[0][fine, columns], self._fine[1]
-        sizes = self._n[columns].astype(np.float64)
-        if len(columns) == 1:
-            median = float(self._median[row, columns[0]])
-            mad = float(self._mad[row, columns[0]])
-        else:
-            median, mad = _pool(grid, levels, sizes)
+        columns, grid, levels, sizes = self._grids(gene, cohorts)
+        median, mad = self.median_mad(gene, cohorts)
         # The grids are float32: compare in float32 so that ties stay ties.
         x32 = float(np.float32(x))
         ranks = [percentile_rank(x32, values, levels) for values in grid]
@@ -294,6 +285,58 @@ class Reference:
             pooled=len(columns) > 1,
         )
 
+    def _grids(self, gene: str, cohorts: Sequence[str],
+               ) -> Tuple[List[int], np.ndarray, np.ndarray, np.ndarray]:
+        """(cohort columns, their quantile grids, levels, cohort sizes)."""
+        row = self.gene_index[gene]
+        columns = [self._cohort_index[c] for c in cohorts if self.has_cohort(c)]
+        fine = self._fine_row.get(row)
+        if fine is None:
+            grid, levels = self._coarse[0][row, columns], self._coarse[1]
+        else:
+            grid, levels = self._fine[0][fine, columns], self._fine[1]
+        return columns, grid, levels, self._n[columns].astype(np.float64)
+
+    def median_mad(self, gene: str, cohorts: Sequence[str]) -> Tuple[float, float]:
+        """What ``compare`` centres and scales z with."""
+        columns, grid, levels, sizes = self._grids(gene, cohorts)
+        if len(columns) == 1:
+            row = self.gene_index[gene]
+            return float(self._median[row, columns[0]]), float(self._mad[row, columns[0]])
+        return _pool(grid, levels, sizes)
+
+    # The rest only serves drawing distributions.
+    def cohort_size(self, cohorts: Sequence[str]) -> int:
+        return int(sum(self._n[self._cohort_index[c]] for c in cohorts if self.has_cohort(c)))
+
+    def quantiles(self, gene: str, cohorts: Sequence[str], at: Sequence[float]) -> List[float]:
+        """Quantiles of one cohort (interpolated in its stored grid), or of several
+        taken together with the approximation ``compare`` uses."""
+        columns, grid, levels, sizes = self._grids(gene, cohorts)
+        if len(columns) == 1:
+            return [float(v) for v in np.interp(at, levels, grid[0])]
+        flat, weights = _pool_points(grid, levels, sizes)
+        order = np.argsort(flat, kind="stable")
+        cumulative = np.cumsum(weights[order])
+        index = np.searchsorted(cumulative, np.asarray(at) * cumulative[-1])
+        return [float(v) for v in flat[order][np.minimum(index, len(flat) - 1)]]
+
+    def samples(self, gene: str, cohort: str) -> Optional[np.ndarray]:
+        """Values of the cohort's samples the bundle keeps for this gene (a random
+        subset of large cohorts); None for a gene outside the bundle's panel."""
+        fine = self._fine_row.get(self.gene_index[gene])
+        if fine is None or not self.has_cohort(cohort):
+            return None
+        values, labels = self._samples
+        return values[fine, labels == self._cohort_index[cohort]]
+
+
+def _pool_points(grid: np.ndarray, levels: np.ndarray, sizes: np.ndarray,
+                 ) -> Tuple[np.ndarray, np.ndarray]:
+    targets = (np.arange(POOL_POINTS) + 0.5) / POOL_POINTS
+    points = np.stack([np.interp(targets, levels, values) for values in grid])
+    return points.ravel(), np.repeat(sizes / POOL_POINTS, POOL_POINTS)
+
 
 def _pool(grid: np.ndarray, levels: np.ndarray, sizes: np.ndarray) -> Tuple[float, float]:
     """Approximate (median, MAD) of several cohorts taken together.
@@ -301,10 +344,7 @@ def _pool(grid: np.ndarray, levels: np.ndarray, sizes: np.ndarray) -> Tuple[floa
     The bundle keeps no pooled statistics, so each cohort is represented by
     ``POOL_POINTS`` evenly spaced points of its quantile function, each worth
     n/POOL_POINTS samples, and the weighted median and MAD of those are used."""
-    targets = (np.arange(POOL_POINTS) + 0.5) / POOL_POINTS
-    points = np.stack([np.interp(targets, levels, values) for values in grid])
-    weights = np.repeat(sizes / POOL_POINTS, POOL_POINTS)
-    flat = points.ravel()
+    flat, weights = _pool_points(grid, levels, sizes)
     median = _weighted_median(flat, weights)
     return median, _weighted_median(np.abs(flat - median), weights)
 
