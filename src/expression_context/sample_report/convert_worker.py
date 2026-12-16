@@ -6,7 +6,10 @@ holds patient-derived data. Typst has no network access without packages, and th
 fixed document below asks for none.
 """
 
+import os
 import sys
+import threading
+import time
 from pathlib import Path
 
 FONTS = Path(__file__).with_name("fonts")
@@ -20,8 +23,29 @@ CPU_SECONDS = 120
 MEMORY_BYTES = 4 * 1024 ** 3
 
 
+def die_with_parent() -> None:
+    """End when the app does. A forced shutdown can end the app before it can
+    kill this process (uvicorn re-raises the signal before tasks are cancelled)."""
+    parent = os.getppid()
+    if sys.platform == "linux":  # the kernel does it, even while Typst holds the GIL
+        import ctypes
+        import signal
+
+        ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+
+    def watch() -> None:
+        while os.getppid() == parent:
+            time.sleep(0.2)
+        os._exit(1)
+
+    threading.Thread(target=watch, daemon=True).start()
+    if os.getppid() != parent:  # gone before the above took effect
+        os._exit(1)
+
+
 def main() -> None:
     kind, ppi = sys.argv[1], float(sys.argv[2])
+    die_with_parent()
     if sys.platform == "linux":
         import resource
 
