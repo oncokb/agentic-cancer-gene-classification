@@ -218,10 +218,15 @@ def test_core_config_and_dependencies_untouched():
     for heavy in ("scipy", "pandas"):
         assert heavy not in all_deps.lower()
     for path in SRC.rglob("*.py"):
-        # NumPy is a dependency of the sample analysis only.
-        allowed = {"numpy"} if MODULE_DIR / "sample_analysis" in path.parents else set()
+        # NumPy is a dependency of the sample analysis and its report only, and
+        # Typst of the report's converter process, which imports nothing else of ours.
+        allowed = set()
+        if {MODULE_DIR / "sample_analysis", MODULE_DIR / "sample_report"} & set(path.parents):
+            allowed = {"numpy"}
+        if path == MODULE_DIR / "sample_report" / "convert_worker.py":
+            allowed = {"typst"}
         for _, name in _imported_modules(path):
-            assert name.split(".")[0] not in {"numpy", "scipy", "pandas"} - allowed, (path, name)
+            assert name.split(".")[0] not in {"numpy", "scipy", "pandas", "typst"} - allowed, (path, name)
 
 
 def test_flag_defaults_off(monkeypatch):
