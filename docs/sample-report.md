@@ -66,7 +66,11 @@ external reference.
 needs no browser, system library or network. Each conversion is a separate
 process with a 60 s limit, CPU and memory caps on Linux, and a size cap; one
 report is made at a time and eight wait, per app process. The SVG is piped in
-and nothing is written to disk.
+and nothing is written to disk. The process ends with its request (timeout,
+cancelled request) and with the app, even on a forced shutdown. Typst refuses an
+SVG that links to a file or a URL, and fetches nothing.
+
+Gene symbols are never shortened: a long one shrinks, and its column widens.
 
 A PNG of a report on the full reference costs about 5 s of CPU and 240 MB, a PDF
 about 1 s and 55 MB (medians and peaks of ten runs on a busy laptop, in the
