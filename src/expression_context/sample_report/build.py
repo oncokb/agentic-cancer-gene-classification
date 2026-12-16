@@ -23,7 +23,7 @@ from src.expression_context.sample_analysis.models import (
 )
 from src.expression_context.sample_analysis.reference import Reference
 from src.expression_context.sample_report import words
-from src.expression_context.sample_report.svg import Svg, fit, width, wrap
+from src.expression_context.sample_report.svg import Svg, fit, shrink, width, wrap
 
 WIDTH = 1224
 MARGIN = 32
@@ -578,10 +578,12 @@ def _gene_card(svg: Svg, context: _Context, candidate: Candidate, rows: List[_Ro
     with svg.panel(x, y, HALF, height, candidate.symbol, ". ".join([kicker, state, *links]) + "."):
         svg.rect(x, y, HALF, height, "#fff", stroke=BORDER, radius=4)
         svg.text(x + 14, y + 20, kicker.upper(), 10, style="semibold", fill=KICKER)
-        symbol, size = fit(candidate.symbol, 230, 22, "italic", 11)
-        svg.text(x + 14, y + 44, symbol, size, style="italic")
         right = x + HALF - 14
         value = f"{words.tpm(gene.tpm)} TPM" if measured else words.ABSENT[gene.status]
+        # A symbol is never shortened: it gets the room the value leaves, and shrinks.
+        room = HALF - 28 - width(value, 16, "semibold") - 16
+        svg.text(x + 14, y + 44, candidate.symbol, shrink(candidate.symbol, room, 22, "italic"),
+                 style="italic")
         svg.text(right, y + 44, value, 16, style="semibold", anchor="end",
                  fill=SAMPLE if measured else FAINT)
         tier, tier_size = fit(words.TIERS[candidate.tier], 290, 11)
@@ -788,12 +790,15 @@ def _group_card(svg: Svg, context: _Context, group: LineageGroupScore,
         line = svg.lines(x + 14, y + 26, lines["name"], 15, 19, style="semibold")
         line = svg.lines(x + 14, line, lines["scores"], 12, 17, style="semibold", fill=SOFT)
         line = svg.lines(x + 14, line, lines["details"], 12, 16, fill=SOFT)
-        right, left = x + HALF - 14, x + 158
-        plot = HALF - 158 - 112
+        # The symbol column grows for long symbols (up to 150), and they shrink beyond.
+        column = min(max([74.0, *(width(m.symbol, 12, "italic") for m in group.markers)]), 150.0)
+        widen = column - 74
+        right, left = x + HALF - 14, x + 158 + widen
+        plot = HALF - 158 - 112 - widen
         rows = _marker_rows(context, group)
         drawn = any(row.box for _, row, _ in rows)
         svg.text(x + 14, line + 4, "Gene", 10, fill=FAINT)
-        svg.text(x + 92, line + 4, "Expected", 10, fill=FAINT)
+        svg.text(x + 92 + widen, line + 4, "Expected", 10, fill=FAINT)
         svg.text(right - 56, line + 4, "z", 10, fill=FAINT, anchor="end")
         svg.text(right, line + 4, "Supports", 10, fill=FAINT, anchor="end")
         top = line + 12
@@ -805,9 +810,9 @@ def _group_card(svg: Svg, context: _Context, group: LineageGroupScore,
             _axis(svg, scale, limit, top, bottom)
         for i, (marker, row, at) in enumerate(rows):
             center = top + MARKER_ROW * (i + 0.5)
-            symbol, size = fit(marker.symbol, 74, 12, "italic", 7)
-            svg.text(x + 14, center + 4, symbol, size, style="italic")
-            svg.text(x + 92, center + 4, "↑ high" if marker.direction == "high" else "↓ low",
+            svg.text(x + 14, center + 4, marker.symbol,
+                     shrink(marker.symbol, column, 12, "italic"), style="italic")
+            svg.text(x + 92 + widen, center + 4, "↑ high" if marker.direction == "high" else "↓ low",
                      11, fill=SOFT)
             if drawn:
                 svg.line(left, center, left + plot, center, GRID)
@@ -861,6 +866,16 @@ COLUMNS = (
     ("l", 36), ("e", 36), ("S", 44), ("ADCs against this gene", 262),
     ("Other drugs (not ADCs)", 136), ("Why it is listed", 216),
 )
+WIDEST_GENE = 232
+
+
+def _columns(shown: Sequence[Candidate]) -> List[Tuple[str, float]]:
+    """COLUMNS, with the gene column wide enough for the longest symbol (up to
+    WIDEST_GENE; beyond, the symbol shrinks). The room comes from the two widest."""
+    need = max([width(c.symbol, 11, "italic") + 10 for c in shown], default=0)
+    extra = min(max(need - dict(COLUMNS)["Gene"], 0), WIDEST_GENE - dict(COLUMNS)["Gene"])
+    give = {"Gene": extra, "ADCs against this gene": -0.6 * extra, "Why it is listed": -0.4 * extra}
+    return [(label, w + give.get(label, 0)) for label, w in COLUMNS]
 
 
 def _cells(context: _Context, candidate: Candidate) -> List[List[Tuple[str, str]]]:
@@ -908,27 +923,31 @@ def _table(svg: Svg, context: _Context, y: float) -> float:
         svg.text(MARGIN, y + 8, "No gene met the conditions for display.", 13, fill=SOFT)
         return y + 18
     size, leading, pad = 11, 15, 5
+    columns = _columns(shown)
     top = y
     rows = []
     for candidate in shown:
-        wrapped = [[(line, style) for text, style in cell
-                    for line in wrap(text, w - 2 * pad, size, style)]
-                   for cell, (_, w) in zip(_cells(context, candidate), COLUMNS, strict=True)]
+        # The symbol stays whole on one line, shrunk if need be; the rest wraps.
+        wrapped = [[piece for text, style in cell for piece in (
+                        [(text, style, shrink(text, w - 2 * pad, size, style))]
+                        if column == "Gene" and text == candidate.symbol else
+                        [(line, style, size) for line in wrap(text, w - 2 * pad, size, style)])]
+                   for cell, (column, w) in zip(_cells(context, candidate), columns, strict=True)]
         rows.append((wrapped, 14 + leading * max(len(cell) for cell in wrapped)))
     height = 28 + sum(h for _, h in rows)
     with svg.panel(MARGIN, top, CONTENT, height, "Top targets",
                    "Displayed genes with their scores, ADCs and the reason for listing them"):
         svg.rect(MARGIN, top, CONTENT, 28, "#eef2f6")
         x = MARGIN
-        for label, w in COLUMNS:
+        for label, w in columns:
             svg.text(x + pad, top + 18, label, 10.5, style="semibold", fill=SLATE)
             x += w
         y = top + 28
         for wrapped, row_height in rows:
             x = MARGIN
-            for cell, (_, w) in zip(wrapped, COLUMNS, strict=True):
-                for i, (line, style) in enumerate(cell):
-                    svg.text(x + pad, y + 17 + i * leading, line, size, style=style,
+            for cell, (_, w) in zip(wrapped, columns, strict=True):
+                for i, (line, style, line_size) in enumerate(cell):
+                    svg.text(x + pad, y + 17 + i * leading, line, line_size, style=style,
                              fill=CAUTION if line == "Low" else INK)
                 x += w
             y += row_height

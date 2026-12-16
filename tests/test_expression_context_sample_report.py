@@ -850,3 +850,32 @@ def _check_numbers(name, seen):
                 fixture.genes.index(marker.symbol), fixture.cohorts.index(declared)]) == 0
             seen["non_panel"] += marker.symbol not in FINE_PANEL
             seen["markers"].append(marker.symbol)
+
+
+@pytest.mark.parametrize("name", CASES)
+def test_gene_symbols_are_never_shortened(name):
+    """Each displayed gene appears whole on one line in its panel and its table row,
+    and each lineage marker in its row."""
+    result = cases()[name][0]
+    texts = [t.text for t in tree(draw(name)).iter(f"{NS}text")]
+    symbols = {c.symbol for c in result.candidates if c.section}
+    symbols |= {m.symbol for g in result.lineage.groups for m in g.markers}
+    for symbol in symbols:
+        assert symbol in texts, symbol
+    for candidate in (c for c in result.candidates if c.section):
+        assert texts.count(candidate.symbol) >= 2, candidate.symbol
+    assert not [t for t in texts if t.endswith("…") and t.rstrip("…") and
+                any(s.startswith(t.rstrip("…")) for s in symbols)]
+
+
+def test_long_symbols_stay_readable():
+    root = tree(draw("crowded"))
+    sizes = {}
+    for t in root.iter(f"{NS}text"):
+        sizes.setdefault(t.text, []).append(float(t.get("font-size")))
+    assert min(sizes["AVERYLONGGENESYMBOLTHATNOBODYUSES1"]) >= 9  # panel and table
+    assert sizes["AVERYLONGGENESYMBOLTHATNOBODYUSES1"][0] >= 12
+    assert min(sizes["ANOTHERLONGGENESYMBOL99"]) >= 9
+    assert all(min(v) >= 11 for k, v in sizes.items() if k in {"TACSTD2", "ERBB2", "CEACAM5"})
+    longest = "W" * 64  # the longest symbol the upload parser accepts
+    assert svg.width(longest, svg.shrink(longest, 100, 12)) <= 100

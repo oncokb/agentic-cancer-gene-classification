@@ -92,6 +92,18 @@ def wrap(text: object, limit: float, size: float, style: str = "regular") -> Lis
     return [*lines, line] if line or not lines else lines
 
 
+def shrink(text: object, limit: float, size: float, style: str = "regular") -> float:
+    """The size at which ``text`` fits in ``limit`` on one line, never larger than
+    ``size``. For what must be shown whole, such as a gene symbol."""
+    natural = width(text, size, style)
+    if natural <= limit:
+        return size
+    size = int(10 * size * limit / natural) / 10
+    while size > 1 and width(text, size, style) > limit:
+        size -= 0.1
+    return round(size, 1)
+
+
 def fit(text: object, limit: float, size: float, style: str = "regular",
         smallest: float = 8) -> Tuple[str, float]:
     """(text, size) on one line: shrunk first, shortened with an ellipsis last."""
