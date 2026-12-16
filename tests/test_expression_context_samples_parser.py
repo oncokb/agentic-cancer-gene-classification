@@ -934,3 +934,25 @@ def test_real_header_takes_precedence_over_leading_comment(comment, sep, header)
 def test_ineligible_comment_cannot_resolve_ambiguous_value_columns(comment):
     data = comment + table([(s, 7, TPM) for s in symbols()], sep=",")
     assert "Ambiguous value column" in rejected(data, "s.csv")
+
+@pytest.mark.parametrize("ordered", [True, False])
+@pytest.mark.parametrize("header", ["SAMPLE_ID", "sampleid", "sample_name"])
+def test_long_samples_are_selected(ordered, header):
+    rows = [(sample, gene, value) for gene in symbols(12)
+            for sample, value in [("P-0000000-T01-IM1", 100), ("P-0000001-T01-IM1", 200)]]
+    if ordered:
+        rows.sort()
+    data = table(rows, header=(header, "HUGO_SYMBOL", "TPM"))
+    kwargs = dict(min_genes=1, min_mapped_genes=1)
+    selected = parse(data, sample_id="P-0000000-T01-IM1", **kwargs)
+    single = parse(table([r for r in rows if r[0].endswith("IM1") and r[0].startswith("P-0000000")],
+                         header=(header, "HUGO_SYMBOL", "TPM")), **kwargs)
+    assert selected.values == single.values
+    assert selected.normalized == single.normalized
+    for identifier in (None, "P-0000002-T01-IM1"):
+        assert "none matches" in rejected(data, sample_id=identifier, **kwargs)
+    assert "sample_id_mismatch" in codes(parse(
+        table([rows[0]], header=(header, "HUGO_SYMBOL", "TPM")),
+        sample_id="P-0000002-T01-TG1", **kwargs))
+    assert "blank sample ID" in rejected(table([("", "GENE0", 1), rows[0]],
+                                               header=(header, "HUGO_SYMBOL", "TPM")), **kwargs)

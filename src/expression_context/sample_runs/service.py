@@ -248,6 +248,7 @@ class SampleRunService:
             max_decompressed_bytes=self.max_decompressed_bytes,
             gene_column=gene_column,
             value_column=value_column,
+            sample_id=sample_id,
             **kwargs,
         )
         report = parsed.report

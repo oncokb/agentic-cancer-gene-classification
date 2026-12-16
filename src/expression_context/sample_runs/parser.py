@@ -646,6 +646,7 @@ def parse_expression_file(
     limits: ParseLimits = ParseLimits(),
     gene_column: Optional[str] = None,
     value_column: Optional[str] = None,
+    sample_id: Optional[str] = None,
 ) -> ParsedSample:
     """Parse, validate and normalize; raises ``SampleFileError`` on rejection.
     ``gene_column`` / ``value_column`` (a header name or a 1-based index)
@@ -756,6 +757,30 @@ def parse_expression_file(
         for i, name in enumerate(names_for_layout or [""] * width)
     ]
     data_prefix = prefix[1:] if has_header else prefix
+    sample_columns = [i for i, name in enumerate(names_for_layout or [])
+                      if _header_key(name) in {"sample_id", "sampleid", "sample", "sample_name"}]
+    if len(sample_columns) > 1:
+        raise _reject("Multiple labelled sample columns; provide one.", **fields)
+    selected_sample = None
+    sample_index = sample_columns[0] if sample_columns else None
+    if sample_index is not None:
+        ids = set()
+        for line_no, row in chain(data_prefix, records):
+            if len(row) == width:
+                identifier = row[sample_index].strip()
+                if not identifier:
+                    raise _reject(f"line {line_no}: blank sample ID.", **fields)
+                ids.add(identifier)
+        if len(ids) > 1:
+            if not sample_id or sample_id.strip() not in ids:
+                raise _reject(f"Found {len(ids)} samples; none matches the form sample ID.", **fields)
+            selected_sample = sample_id.strip()
+        elif ids:
+            selected_sample = next(iter(ids))
+        records = _records(text, delimiter, limits)
+        if has_header:
+            next(records, None)
+        data_prefix = []
     gene_col, id_type, value_col = layout.gene, layout.id_type, layout.value
     gene_name, value_name = names[gene_col.index], names[value_col.index]
     fields.update(gene_column=gene_name[:MAX_LABEL_CHARS], gene_id_type=id_type,
@@ -775,6 +800,12 @@ def parse_expression_file(
         warnings.append(ValidationWarning(
             code="value_column_not_tpm",
             message=f"Value column {value_name!r} is not labelled TPM; treated as TPM{hint}.",
+        ))
+
+    if sample_index is not None and selected_sample and sample_id and selected_sample != sample_id.strip():
+        warnings.append(ValidationWarning(
+            code="sample_id_mismatch",
+            message="The file's sample ID differs from the form sample ID; check the pairing.",
         ))
 
     errors: List[str] = []
@@ -798,6 +829,9 @@ def parse_expression_file(
                 raise _reject(f"More than {limits.max_rows} data rows.", **fields)
             if len(row) != width:
                 error_at(line_no, f"expected {width} columns, found {len(row)}")
+                continue
+            if sample_index is not None and row[sample_index].strip() != selected_sample:
+                n_rows -= 1
                 continue
             raw_id, raw_value = row[gene_col.index], row[value_col.index]
             # The value is validated first: a bad value is an error even on a
