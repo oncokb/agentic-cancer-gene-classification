@@ -2,19 +2,32 @@
 
 from __future__ import annotations
 
+import asyncio
+import http.server
+import os
 import re
 import shutil
+import signal
+import socket
 import struct
 import subprocess
+import sys
+import threading
+import time
+import urllib.request
 import xml.etree.ElementTree as ET
+import zlib
 from dataclasses import dataclass
+from pathlib import Path
 
+import numpy as np
 import pytest
 
+from src.expression_context.sample_analysis.config import AnalysisConfig
 from src.expression_context.sample_report import build, convert, svg, words
 from src.expression_context.sample_report.build import render_svg
 from src.expression_context.sample_report.convert import ConversionFailed, Limiter, ReportBusy
-from tests.expression_context_analysis_helpers import sample
+from tests.expression_context_analysis_helpers import FINE_PANEL, _arrays, sample
 from tests.expression_context_report_helpers import (
     INFO,
     RUN_ID,
@@ -22,12 +35,15 @@ from tests.expression_context_report_helpers import (
     analyze,
     bundle,
     cases,
+    inputs,
 )
 
 pytestmark = pytest.mark.no_real_redis
+ROOT = Path(__file__).resolve().parents[1]
 NS = "{http://www.w3.org/2000/svg}"
 CASES = ("concordant", "discordant", "typical", "ambiguous", "insufficient_coverage",
-         "missing_genes", "no_cohort", "uncovered_cancer", "mismatched_bundle", "crowded")
+         "missing_genes", "no_cohort", "uncovered_cancer", "mismatched_bundle", "crowded",
+         "longest_fields")
 
 
 def draw(name):
@@ -431,3 +447,406 @@ def test_info_is_the_only_source_of_the_sample_id():
     """The stored result carries none, so neither does anything made from it."""
     assert SAMPLE_ID not in cases()["concordant"][0].model_dump_json()
     assert INFO.sample_id == SAMPLE_ID
+
+
+def test_longest_fields_are_the_upload_limits():
+    from src.expression_context.sample_runs.models import SAMPLE_ID_PATTERN
+    from src.expression_context.sample_runs.service import MAX_ASSAY_CHARS
+
+    info = cases()["longest_fields"][1]
+    assert SAMPLE_ID_PATTERN.match(info.sample_id) and not SAMPLE_ID_PATTERN.match(info.sample_id + "W")
+    assert len(info.assay) == MAX_ASSAY_CHARS
+    report = draw("longest_fields")
+    assert len(report.svg) < 2_000_000
+    text = visible(report).replace("\n", "")
+    assert info.sample_id in text.replace(" ", "") and "<&>" in text
+
+
+# ----------------------------------------------- the converter's child process
+
+
+def _gone(pid: int) -> bool:
+    """Ended and reaped: a zombie still answers signal 0."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+@pytest.fixture
+def children(monkeypatch):
+    made = []
+    real = asyncio.create_subprocess_exec
+
+    async def spy(*args, **kwargs):
+        process = await real(*args, **kwargs)
+        made.append((process, args, kwargs))
+        return process
+
+    monkeypatch.setattr(convert.asyncio, "create_subprocess_exec", spy)
+    return made
+
+
+async def _until(condition, seconds=60.0):
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline
+        await asyncio.sleep(0.02)
+
+
+async def test_timeout_kills_and_reaps_the_child(children):
+    report = draw("crowded")
+    with pytest.raises(ConversionFailed, match="too long"):
+        await convert.convert(report.svg, "png", report.height, timeout=0.3)
+    (process, args, kwargs), = children
+    assert process.returncode is not None and _gone(process.pid)
+    # Nothing but a pipe carries the SVG, and the child gets no environment.
+    assert kwargs["env"] == {} and kwargs["stdin"] == asyncio.subprocess.PIPE
+    assert all(isinstance(a, str) and not a.endswith(".svg") for a in args)
+
+
+async def test_cancelled_request_kills_the_child_and_frees_its_slot(children):
+    report = draw("crowded")
+    limiter = Limiter(concurrency=1, waiting=0)
+
+    async def request():
+        async with limiter.slot():
+            await convert.convert(report.svg, "png", report.height)
+
+    task = asyncio.create_task(request())
+    await _until(lambda: children)
+    await asyncio.sleep(0.2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    process = children[0][0]
+    assert process.returncode is not None and _gone(process.pid)
+    async with limiter.slot():  # would be ReportBusy if the slot were still held
+        pass
+
+
+SERVER = """
+import sys
+import uvicorn
+from fastapi import FastAPI
+from src.expression_context.sample_report import convert
+
+svg, height = open(sys.argv[2], "rb").read(), float(sys.argv[3])
+app = FastAPI()
+
+@app.get("/png")
+async def png():
+    return len(await convert.convert(svg, "png", height))
+
+uvicorn.run(app, host="127.0.0.1", port=int(sys.argv[1]), log_level="warning")
+"""
+
+
+@pytest.mark.parametrize("signals", [(signal.SIGTERM,), (signal.SIGTERM, signal.SIGINT)],
+                         ids=["graceful", "forced"])
+def test_app_shutdown_leaves_no_child_and_does_not_hang(tmp_path, signals):
+    """SIGTERM lets the conversion finish (it has its own timeout); an interrupt
+    after it forces the exit, which cancels it. Either way the child goes with the app."""
+    if not shutil.which("pgrep"):
+        pytest.skip("needs pgrep")
+    report = draw("crowded")
+    (tmp_path / "server.py").write_text(SERVER)
+    (tmp_path / "r.svg").write_bytes(report.svg)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    server = subprocess.Popen(
+        [sys.executable, str(tmp_path / "server.py"), str(port), str(tmp_path / "r.svg"),
+         str(report.height)], cwd=ROOT, env={**os.environ, "PYTHONPATH": str(ROOT)})
+    answer = {}
+    try:
+        deadline = time.monotonic() + 120
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                break
+            except OSError:
+                assert server.poll() is None and time.monotonic() < deadline
+                time.sleep(0.1)
+
+        def get():
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/png", timeout=180) as r:
+                    answer["status"] = r.status
+            except Exception as exc:  # the forced exit drops the connection
+                answer["error"] = type(exc).__name__
+
+        client = threading.Thread(target=get)
+        client.start()
+        worker = None
+        while worker is None:
+            found = subprocess.run(["pgrep", "-P", str(server.pid)], capture_output=True, text=True)
+            worker = int(found.stdout.split()[0]) if found.stdout.split() else None
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        started = time.monotonic()
+        for sent in signals:
+            server.send_signal(sent)
+            time.sleep(0.3)
+        server.wait(timeout=convert.TIMEOUT_SECONDS + 30)  # no hang
+        took = time.monotonic() - started
+        client.join(timeout=30)
+        ended = time.monotonic() + 5  # the child notices within a fraction of a second
+        while not _gone(worker) and time.monotonic() < ended:
+            time.sleep(0.05)
+        assert _gone(worker), "the conversion outlived the app"
+        if len(signals) == 1:
+            assert answer.get("status") == 200
+        else:
+            assert took < 20 and "status" not in answer
+    finally:
+        if server.poll() is None:
+            server.kill()
+            server.wait()
+
+
+def test_the_converter_writes_no_file(tmp_path):
+    """Run as ``convert`` runs it, but with every place a program could write to
+    pointed at empty folders: they stay empty."""
+    report = draw("discordant")
+    places = {name: tmp_path / name for name in ("cwd", "tmp", "home", "cache")}
+    for path in places.values():
+        path.mkdir()
+    env = {"TMPDIR": str(places["tmp"]), "TEMP": str(places["tmp"]), "HOME": str(places["home"]),
+           "XDG_CACHE_HOME": str(places["cache"])}
+    for kind in ("pdf", "png"):
+        out = subprocess.run([sys.executable, "-I", str(convert.WORKER), kind, "72"],
+                             input=report.svg, capture_output=True, cwd=places["cwd"], env=env,
+                             timeout=120, check=True).stdout
+        assert out[:4] in (b"%PDF", b"\x89PNG")
+    assert [p for path in places.values() for p in path.rglob("*")] == []
+
+
+# ------------------------------------------------------------- Typst isolation
+
+
+def _png(rgb) -> bytes:
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    raw = b"".join(b"\x00" + bytes(rgb) * 40 for _ in range(40))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 40, 40, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+async def test_typst_loads_no_file_and_no_url(tmp_path):
+    """An SVG that points at a local file or a URL: neither is embedded or fetched."""
+    image = tmp_path / "red.png"
+    image.write_bytes(_png((255, 0, 0)))
+    hits = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            hits.append(self.path)
+            body = _png((0, 0, 255))
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/blue.png"
+    links = [str(image), image.as_uri(), url, "red.png", "../red.png"]
+
+    def document(extra: str) -> bytes:
+        return (f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
+                f'width="{convert.SVG_WIDTH}" height="100" viewBox="0 0 {convert.SVG_WIDTH} 100">'
+                f'<rect width="100%" height="100%" fill="#fff"/>{extra}</svg>').encode()
+
+    outcomes = set()
+    try:
+        for kind in ("pdf", "png"):
+            plain = await convert.convert(document(""), kind, 100)
+            for link in links:  # one at a time: one refusal must not hide another
+                for attribute in ("href", "xlink:href"):
+                    linked = document(f'<image x="20" y="20" width="40" height="40" '
+                                      f'{attribute}="{link}"/>')
+                    try:
+                        output = await convert.convert(linked, kind, 100)
+                    except ConversionFailed:
+                        outcomes.add("refused")  # nothing embedded either
+                        continue
+                    outcomes.add("ignored")
+                    assert b"/Image" not in output if kind == "pdf" else output == plain
+    finally:
+        server.shutdown()
+    assert hits == [] and outcomes
+
+
+# --------------------------------------------------- numbers, checked outside
+
+
+def _independent_x(values) -> dict:
+    """The sample's log2(TPM+1) over the fixture's genes, as the bundle defines it:
+    below 1e-4 is zero, the present genes are rescaled to a million."""
+    genes = list(_arrays()["genome_stats.npz"]["genes"])
+    tpm = np.zeros(len(genes))
+    for symbol, value in values.items():
+        tpm[genes.index(symbol)] += value
+    tpm[tpm < 1e-4] = 0
+    x = np.log2(tpm * 1e6 / tpm.sum() + 1)
+    return {g: float(x[i]) for i, g in enumerate(genes) if g in values}
+
+
+def _midrank(x: float, grid, levels) -> float:
+    grid, x = np.asarray(grid, np.float32), np.float32(x)
+    ties = np.flatnonzero(grid == x)
+    if len(ties):
+        return float(levels[ties[0]] + levels[ties[-1]]) / 2
+    return float(np.interp(x, grid, levels, left=0.0, right=1.0))
+
+
+class Fixture:
+    def __init__(self):
+        arrays = _arrays()
+        self.stats, self.panel = arrays["genome_stats.npz"], arrays["panel.npz"]
+        self.genes = list(self.stats["genes"])
+        self.cohorts = list(self.stats["cohorts"])
+
+    def grid(self, gene, cohort):
+        c = self.cohorts.index(cohort)
+        if gene in FINE_PANEL:
+            row = list(self.panel["genes"]).index(gene)
+            return self.panel["quantiles"][row, c], self.panel["quantile_levels"]
+        return self.stats["quantiles"][self.genes.index(gene), c], self.stats["quantile_levels"]
+
+    def percentile(self, gene, x, cohorts):
+        sizes = [int(self.stats["n"][self.cohorts.index(c)]) for c in cohorts]
+        ranks = [_midrank(x, *self.grid(gene, c)) for c in cohorts]
+        return 100 * sum(n * r for n, r in zip(sizes, ranks)) / sum(sizes)
+
+    def z(self, gene, x, cohort, config=AnalysisConfig()):
+        row, c = self.genes.index(gene), self.cohorts.index(cohort)
+        median, mad = float(self.stats["median"][row, c]), float(self.stats["mad"][row, c])
+        scale = config.mad_scale * mad
+        return (x - median) / max(scale, config.z_scale_floor), scale < config.z_scale_floor
+
+
+def _number(text: str) -> float:
+    return float(text.replace(",", "").replace("−", "-").replace("+", ""))
+
+
+def _shown(text: str, expected: float, decimals: int) -> None:
+    """``text`` is ``expected`` rounded to ``decimals``."""
+    assert abs(_number(text) - expected) <= 0.5 * 10 ** -decimals + 1e-6, (text, expected)
+
+
+def _tpm_shown(text: str, x: float) -> None:
+    tpm = 2 ** x - 1
+    if text == "<0.1":
+        assert 0 < tpm < 0.05
+    else:
+        _shown(text, tpm, 0 if tpm >= 99.95 else 1)
+
+
+def _percentile_shown(text: str, expected: float) -> None:
+    if text == ">99.9":
+        assert 99.95 <= expected < 100
+    elif text == "<0.1":
+        assert 0 < expected < 0.05
+    else:
+        _shown(text, expected, 1)
+
+
+def _parts(group):
+    texts = [(float(t.get("x")), float(t.get("y")), t.text, t.get("text-anchor"))
+             for t in group.iter(f"{NS}text")]
+    diamonds = [tuple(map(float, re.match(r"M(-?[\d.]+) (-?[\d.]+)l", p.get("d")).groups()))
+                for p in group.iter(f"{NS}path") if p.get("fill") == build.SAMPLE]
+    ticks = sorted((x, int(t.replace(",", ""))) for x, y, t, anchor in texts
+                   if anchor == "middle" and re.fullmatch(r"\d[\d,]*", t or ""))
+    return texts, diamonds, ticks
+
+
+def _px(ticks, x: float) -> float:
+    """Where the axis puts log2(TPM+1) = x, from its first and last tick label."""
+    (a, low), (b, high) = ticks[0], ticks[-1]
+    low, high = np.log2(low + 1), np.log2(high + 1)
+    return a + (b - a) * (x - low) / (high - low)
+
+
+def test_printed_and_drawn_numbers_match_the_fixture():
+    """TPM, z, percentiles and the sample's position, for every displayed gene and
+    lineage marker of two cases, against values computed here from the fixture."""
+    seen = {"genes": [], "markers": [], "zero_heavy": 0, "floored": 0, "missing": 0, "non_panel": 0}
+    for name in ("concordant", "missing_genes"):
+        _check_numbers(name, seen)
+    assert len(set(seen["genes"])) >= 8 and len(set(seen["markers"])) >= 8, seen
+    assert seen["zero_heavy"] and seen["floored"] and seen["non_panel"], seen
+    assert seen["missing"] >= 2, seen
+
+
+def _check_numbers(name, seen):
+    values, declared = inputs()[name]
+    result = cases()[name][0]
+    assert result.lineage.z_reference == "declared" and result.declared_cancer.cohorts == [declared]
+    x_of, fixture = _independent_x(values), Fixture()
+    root = tree(draw(name))
+    groups = {g.find(f"{NS}title").text: g for g in root if g.get("data-box")}
+
+    for candidate in (c for c in result.candidates if c.section):
+        texts, diamonds, ticks = _parts(groups[candidate.symbol])
+        gene = candidate.symbol
+        if gene not in values:
+            seen["missing"] += 1
+            assert diamonds == [] and any(t == "Not measured in this upload" for *_, t, _ in texts)
+            assert [t for *_, t, _ in texts if t.startswith("Percentile")] == []
+            seen["genes"].append(gene)
+            continue
+        x = x_of[gene]
+        tpm, = [t[:-4] for *_, t, _ in texts if t and re.fullmatch(r"[\d,.<]+ TPM", t)]
+        _tpm_shown(tpm, x)
+        rows = {y: t[len("Percentile "):] for _, y, t, _ in texts if t.startswith("Percentile ")}
+        zs = {y - 13: t[2:] for _, y, t, _ in texts if t.startswith("z ")}
+        labels = {y: t for gx, y, t, anchor in texts if y in rows and anchor is None}
+        for y, shown in rows.items():
+            cohorts = [declared] if labels[y] == declared else fixture.cohorts
+            assert labels[y] in (declared, "All cohorts"), labels[y]
+            _percentile_shown(shown, fixture.percentile(gene, x, cohorts))
+            if labels[y] == declared:
+                z, floored = fixture.z(gene, x, declared)
+                _shown(zs[y], z, 1)
+                seen["floored"] += floored
+        assert len(diamonds) == len(rows) and len(ticks) >= 2
+        for dx, _ in diamonds:
+            assert abs(dx - _px(ticks, x)) <= 0.3, (gene, dx, _px(ticks, x))
+        median = float(fixture.stats["median"][fixture.genes.index(gene),
+                                                fixture.cohorts.index(declared)])
+        seen["zero_heavy"] += median == 0
+        seen["non_panel"] += gene not in FINE_PANEL
+        seen["genes"].append(gene)
+
+    for group in result.lineage.groups:
+        texts, diamonds, ticks = _parts(groups[group.name])
+        symbols = {y - 4: t for gx, y, t, _ in texts if t in {m.symbol for m in group.markers}}
+        for marker in group.markers:
+            y, = [y for y, t in symbols.items() if t == marker.symbol]
+            row = [t for _, ty, t, _ in texts if ty == y + 4 and t != marker.symbol]
+            here = [dx for dx, dy in diamonds if abs(dy + 5.5 - y) < 0.2]
+            if marker.symbol not in values:
+                assert "not measured" in row and here == []
+                seen["missing"] += 1
+                seen["markers"].append(marker.symbol)
+                continue
+            x = x_of[marker.symbol]
+            z, floored = fixture.z(marker.symbol, x, declared)
+            shown_z, = [t for t in row if re.fullmatch(r"[+−]?\d+\.\d", t)]
+            _shown(shown_z, z, 1)
+            dx, = here
+            assert abs(dx - _px(ticks, x)) <= 0.3, (marker.symbol, dx, _px(ticks, x))
+            seen["floored"] += floored
+            seen["zero_heavy"] += float(fixture.stats["median"][
+                fixture.genes.index(marker.symbol), fixture.cohorts.index(declared)]) == 0
+            seen["non_panel"] += marker.symbol not in FINE_PANEL
+            seen["markers"].append(marker.symbol)

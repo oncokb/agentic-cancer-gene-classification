@@ -23,6 +23,10 @@ SAMPLE_ID = "P-0000000-T01-TG1"
 INFO = SampleInfo(run_id=RUN_ID, sample_id=SAMPLE_ID, assay="Synthetic RNA assay",
                   analyzed_at=datetime(2026, 1, 2, 3, 4, tzinfo=timezone.utc))
 NE_MARKERS = ("CHGA", "SYP", "ENO2", "TUBB2B", "ASCL1", "NEUROD1", "INSM1", "DLL3", "SEZ6", "NCAM1")
+# The upload's limits: SAMPLE_ID_PATTERN and MAX_ASSAY_CHARS. "W" is the widest
+# letter, and an assay may hold any text.
+LONGEST = SampleInfo(run_id=RUN_ID, sample_id="W" * 128, assay=("W" * 59 + " <&> ") * 2,
+                     analyzed_at=INFO.analyzed_at)
 Case = Tuple[AnalysisResult, SampleInfo, Optional[Reference]]
 
 
@@ -93,27 +97,35 @@ def crowded() -> Case:
 
 
 @functools.cache
-def cases() -> Dict[str, Case]:
-    reference = bundle()
+def inputs() -> Dict[str, Tuple[Dict[str, float], str]]:
+    """The uploaded values and declared cancer type of each analyzed case."""
     values = ne_like_bladder()
     elsewhere = sample("LUAD", **{s: 900.0 for s in NE_MARKERS}, NECTIN4=0.4, TACSTD2=0.6)
     missing = {g: v for g, v in values.items()
                if g not in {"NECTIN4", "SEZ6", "CHGA", "SYP", *high_markers("Luminal")[:9]}}
     few = {g: v for i, (g, v) in enumerate(values.items()) if i % 4 == 0 or g == "NECTIN4"}
     both = sample(**{s: 260.0 for s in (*high_markers("Basal"), *high_markers("Mesench"))})
-    results = {
-        "concordant": analyze(values),
-        "discordant": analyze(elsewhere),
-        "typical": analyze(sample()),
-        "ambiguous": analyze(both),
-        "insufficient_coverage": analyze(few),
-        "missing_genes": analyze(missing),
-        "no_cohort": analyze(values, "neuroblastoma"),
-        "uncovered_cancer": analyze(sample("THCA"), "THCA"),
+    return {
+        "concordant": (values, "BLCA"),
+        "discordant": (elsewhere, "BLCA"),
+        "typical": (sample(), "BLCA"),
+        "ambiguous": (both, "BLCA"),
+        "insufficient_coverage": (few, "BLCA"),
+        "missing_genes": (missing, "BLCA"),
+        "no_cohort": (values, "neuroblastoma"),
+        "uncovered_cancer": (sample("THCA"), "THCA"),
     }
+
+
+@functools.cache
+def cases() -> Dict[str, Case]:
+    reference = bundle()
+    results = {name: analyze(values, declared) for name, (values, declared) in inputs().items()}
     found: Dict[str, Case] = {name: (r, INFO, reference) for name, r in results.items()}
     other = results["discordant"].model_copy(deep=True)
     other.versions.bundle_id = "e" * 64
     found["mismatched_bundle"] = (other, INFO, reference)
     found["crowded"] = crowded()
+    # The longest values the upload accepts, in every uploaded field the report shows.
+    found["longest_fields"] = (results["discordant"], LONGEST, reference)
     return found

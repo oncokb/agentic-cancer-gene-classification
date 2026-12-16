@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import shutil
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ from fastapi.testclient import TestClient
 from src.config import settings as acgc_settings
 from src.expression_context import register_expression_context
 from src.expression_context import web
+from src.expression_context.sample_analysis.reference import ReferenceProvider
 from src.expression_context.sample_report import router as report_router
 from src.expression_context.sample_report.convert import ConversionFailed, ReportBusy
 from tests.expression_context_analysis_helpers import write_bundle
@@ -375,3 +377,32 @@ def test_every_refusal_is_no_store(tmp_path, monkeypatch, bundle_dir):
         wait_for(client, waiting, "done")
     # Status codes and bodies are those of the helpers, unchanged.
     assert len(answers) == 38
+
+
+def test_tampered_bundle(tmp_path, monkeypatch, bundle_dir, caplog):
+    """A result made with a good bundle, read after the bundle on disk was changed:
+    the bundle is refused, and the stored result is still shown, without it."""
+    copy = tmp_path / "bundle"
+    shutil.copytree(bundle_dir, copy)
+    harness = ReportHarness(tmp_path, monkeypatch, copy)
+    with TestClient(harness.app) as client:
+        run_id = upload(client)
+        wait_for(client, run_id, "done")
+        data = bytearray((copy / "panel.npz").read_bytes())
+        data[len(data) // 2] ^= 0xFF
+        (copy / "panel.npz").write_bytes(bytes(data))
+        runner = harness.app.state.expression_context_samples.analysis
+        runner.reference = ReferenceProvider(str(copy))  # as after a restart
+        page = client.get(page_url(run_id))
+        assert page.status_code == 200 and "left out" in page.text
+        assert "the reference data is not loaded on this server" in page.text
+        assert runner.reference.unavailable_reason is not None
+        assert "All cohorts, by cancer type" not in page.text
+        assert 'id="sr-rerun"' not in page.text  # a re-run would be refused
+        for kind, (media, start) in KINDS.items():
+            response = client.get(f"{URL}/{run_id}/report.{kind}")
+            assert response.status_code == 200, response.text
+            assert response.headers["content-type"] == media and response.content.startswith(start)
+        svg = client.get(f"{URL}/{run_id}/report.svg").text
+        assert "Reference data unavailable" in svg and "NECTIN4" in svg
+    assert "rejected" in caplog.text and SAMPLE_ID not in caplog.text
