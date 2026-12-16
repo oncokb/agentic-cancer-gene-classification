@@ -20,3 +20,9 @@ benchmarks/results
 
 # Independent statistics pipeline; excluded from the application image.
 expression_stats/
+
+# Locally built CIViC snapshot artifacts; keep data/civic/manifest.pinned.json.
+data/civic/raw/
+data/civic/*.sqlite
+data/civic/*.sqlite-*
+data/civic/*.manifest.json
