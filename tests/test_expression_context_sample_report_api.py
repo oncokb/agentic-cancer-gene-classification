@@ -1,0 +1,306 @@
+"""Report page and downloads: access, states, headers, and nothing leaking."""
+
+from __future__ import annotations
+
+import logging
+import re
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from src.config import settings as acgc_settings
+from src.expression_context import register_expression_context
+from src.expression_context import web
+from src.expression_context.sample_report import router as report_router
+from src.expression_context.sample_report.convert import ConversionFailed
+from tests.expression_context_analysis_helpers import write_bundle
+from tests.expression_context_helpers import (
+    FakeLiteratureGate,
+    make_service,
+    make_settings,
+    seeded_bundles,
+)
+from tests.test_expression_context_sample_analysis_api import (
+    SAMPLE_ID,
+    Gate,
+    Harness,
+    upload,
+    wait_for,
+)
+from tests.test_expression_context_samples_api import ADMIN, CURATOR, OTHER, SAME_ORIGIN, URL, VIEWER
+
+pytestmark = [
+    pytest.mark.no_real_redis,
+    pytest.mark.httpx_mock(assert_all_responses_were_requested=False),
+]
+ROOT = Path(__file__).resolve().parents[1]
+KINDS = {"svg": ("image/svg+xml", b"<svg "), "pdf": ("application/pdf", b"%PDF-"),
+         "png": ("image/png", b"\x89PNG")}
+
+
+def page_url(run_id):
+    return f"/expression-context/samples/{run_id}/report"
+
+
+def every_url(run_id):
+    return [page_url(run_id), *(f"{URL}/{run_id}/report.{kind}" for kind in KINDS)]
+
+
+@pytest.fixture(scope="module")
+def bundle_dir(tmp_path_factory):
+    path = tmp_path_factory.mktemp("bundle") / "v1"
+    write_bundle(path)
+    return path
+
+
+class ReportHarness(Harness):
+    def __init__(self, tmp_path, monkeypatch, reference_dir, **kwargs):
+        super().__init__(tmp_path, monkeypatch, reference_dir, **kwargs)
+
+        async def request_user(request):
+            return self.user
+
+        monkeypatch.setattr(web, "get_request_user", request_user)
+
+
+@pytest.fixture
+def harness(tmp_path, monkeypatch, bundle_dir):
+    return ReportHarness(tmp_path, monkeypatch, bundle_dir)
+
+
+def test_page_and_downloads(harness, caplog):
+    caplog.set_level(logging.DEBUG)
+    with TestClient(harness.app) as client:
+        run_id = upload(client)
+        wait_for(client, run_id, "done")
+        page = client.get(page_url(run_id))
+        assert page.status_code == 200 and page.headers["content-type"].startswith("text/html")
+        assert page.headers["cache-control"] == "no-store"
+        assert "RESEARCH USE ONLY" in page.text and SAMPLE_ID in page.text
+        assert 'id="sr-rerun"' in page.text
+        # The id is in the document only: not in its title, links or attributes.
+        assert SAMPLE_ID not in re.search("<title>.*?</title>", page.text).group()
+        assert not re.search(rf'="[^"]*{SAMPLE_ID}', page.text)
+        for kind, (media, start) in KINDS.items():
+            response = client.get(f"{URL}/{run_id}/report.{kind}")
+            assert response.status_code == 200, response.text
+            assert response.headers["content-type"] == media
+            assert response.content.startswith(start)
+            assert response.headers["cache-control"] == "no-store"
+            assert response.headers["x-content-type-options"] == "nosniff"
+            assert response.headers["content-disposition"] == (
+                f'attachment; filename="rna-report-{run_id}.{kind}"')
+            assert SAMPLE_ID not in str(response.headers)
+            assert f'href="{URL}/{run_id}/report.{kind}"' in page.text
+            if kind == "svg":
+                assert response.text.strip() in page.text  # the same document
+        assert client.get(f"{URL}/{run_id}/report.exe").status_code == 422
+    assert SAMPLE_ID not in caplog.text
+
+
+def test_content_security_policy_fits_the_page(harness):
+    with TestClient(harness.app) as client:
+        run_id = upload(client)
+        wait_for(client, run_id, "done")
+        page = client.get(page_url(run_id))
+        policy = page.headers["content-security-policy"]
+        assert "default-src 'none'" in policy and "unsafe" not in policy
+        assert re.findall(r"<script([^>]*)>", page.text) == [
+            ' src="/expression-context/samples/static/sample-report.js"']
+        assert " style=" not in page.text and " onclick" not in page.text
+        assert page.text.count("<style>") == 1
+        for asset in re.findall(r'(?:src|href)="(/expression-context/samples/static/[^"]+)"', page.text):
+            assert client.get(asset).status_code == 200
+        assert client.get("/expression-context/samples/static/router.py").status_code == 404
+
+
+def test_access(harness, monkeypatch):
+    with TestClient(harness.app) as client:
+        run_id = upload(client)
+        wait_for(client, run_id, "done")
+        for bad in ("not-a-run", "0" * 32):
+            assert [client.get(u).status_code for u in every_url(bad)] == [404] * 4
+        harness.user = OTHER
+        assert [client.get(u).status_code for u in every_url(run_id)] == [404] * 4
+        harness.user = VIEWER
+        assert [client.get(u).status_code for u in every_url(run_id)] == [403] * 4
+        harness.user = CURATOR.model_copy(update={"status": "disabled"})
+        assert [client.get(u).status_code for u in every_url(run_id)] == [403] * 4
+        harness.user = ADMIN
+        assert [client.get(u).status_code for u in every_url(run_id)] == [200] * 4
+        harness.user = None  # signed out
+        response = client.get(page_url(run_id), follow_redirects=False)
+        assert response.status_code == 303
+        assert response.headers["location"] == (
+            f"/login?redirect_to=%2Fexpression-context%2Fsamples%2F{run_id}%2Freport")
+        harness.user = ADMIN
+        monkeypatch.setattr(acgc_settings, "auth_enabled", False)
+        assert [client.get(u).status_code for u in every_url(run_id)] == [403] * 4
+        monkeypatch.setattr(acgc_settings, "auth_enabled", True)
+        harness.user = CURATOR
+        assert client.delete(f"{URL}/{run_id}", headers=SAME_ORIGIN).status_code == 204
+        assert [client.get(u).status_code for u in every_url(run_id)] == [404] * 4
+
+
+def test_deleted_while_drawing_is_404(harness, monkeypatch):
+    draw = report_router.render_svg
+    with TestClient(harness.app) as client:
+        for index in range(2):
+            run_id = upload(client)
+            wait_for(client, run_id, "done")
+
+            def draw_and_delete(*args, run_id=run_id):
+                harness.store.runs.pop(run_id)
+                return draw(*args)
+
+            monkeypatch.setattr(report_router, "render_svg", draw_and_delete)
+            assert client.get(every_url(run_id)[index]).status_code == 404
+
+
+def test_without_the_samples_flag_there_are_no_routes():
+    async def factory(app, settings):
+        return make_service(gate=FakeLiteratureGate(), bundles=seeded_bundles())
+
+    app = FastAPI()
+    assert register_expression_context(app, settings=make_settings(), service_factory=factory)
+    with TestClient(app) as client:
+        assert [client.get(u).status_code for u in every_url("0" * 32)] == [404] * 4
+        assert client.get("/expression-context/samples/static/sample-report.js").status_code == 404
+
+
+def test_waiting_and_running(tmp_path, monkeypatch, bundle_dir):
+    gate = Gate()
+    harness = ReportHarness(tmp_path, monkeypatch, bundle_dir, analyze=gate)
+    with TestClient(harness.app) as client:
+        try:
+            running = upload(client)
+            wait_for(client, running, "analyzing")
+            waiting = upload(client)
+            for run_id, state, words in ((running, "analyzing", "The analysis is running."),
+                                         (waiting, "queued", "The analysis is waiting to start.")):
+                page = client.get(page_url(run_id))
+                assert page.status_code == 200 and page.headers["cache-control"] == "no-store"
+                assert words in page.text and f'data-state="{state}"' in page.text
+                assert "Research use only" in page.text
+                assert 'id="sr-rerun"' not in page.text and "<svg" not in page.text
+                for kind in KINDS:
+                    response = client.get(f"{URL}/{run_id}/report.{kind}")
+                    assert response.status_code == 409
+                    assert response.json()["detail"]["code"] == state
+                    assert response.headers["cache-control"] == "no-store"
+        finally:
+            gate.release.set()
+        wait_for(client, waiting, "done")
+
+
+def test_failed_run_offers_a_rerun(tmp_path, monkeypatch, bundle_dir):
+    def explode(*args, **kwargs):
+        raise RuntimeError(SAMPLE_ID)
+
+    harness = ReportHarness(tmp_path, monkeypatch, bundle_dir, analyze=explode)
+    with TestClient(harness.app) as client:
+        run_id = upload(client)
+        reason = wait_for(client, run_id, "failed").json()["reason"]
+        page = client.get(page_url(run_id))
+        assert "The analysis failed" in page.text and reason["message"].split(".")[0] in page.text
+        assert 'id="sr-rerun"' in page.text and 'data-state="stopped"' in page.text
+        assert SAMPLE_ID not in page.text
+        assert client.get(f"{URL}/{run_id}/report.pdf").status_code == 409
+
+
+def test_reference_unavailable_offers_none(tmp_path, monkeypatch):
+    harness = ReportHarness(tmp_path, monkeypatch, None)
+    with TestClient(harness.app) as client:
+        page = client.get(page_url(upload(client)))
+        assert "no reference bundle is configured" in page.text
+        assert 'id="sr-rerun"' not in page.text
+
+
+@pytest.mark.parametrize("loaded", [True, False])
+def test_result_of_another_bundle(harness, loaded):
+    """The stored result is still shown, without anything from the loaded bundle."""
+    with TestClient(harness.app) as client:
+        run_id = upload(client)
+        wait_for(client, run_id, "done")
+        reference = harness.app.state.expression_context_samples.analysis.reference
+        if loaded:
+            reference._reference.bundle_id = "e" * 64
+        else:
+            reference._reference, reference.unavailable_reason = None, "Unavailable."
+        page = client.get(page_url(run_id))
+        assert page.status_code == 200 and "left out" in page.text
+        assert "All cohorts, by cancer type" not in page.text
+        assert ('id="sr-rerun"' in page.text) is loaded
+
+
+@pytest.mark.parametrize("change", [{"schema_version": "2"}, {"lineage": None}])
+def test_result_of_another_format(harness, change, caplog):
+    with TestClient(harness.app) as client:
+        run_id = upload(client)
+        wait_for(client, run_id, "done")
+        runner = harness.app.state.expression_context_samples.analysis
+        load = runner._load
+        runner._load = lambda *args: {"result": {**load(*args)["result"], **change}}
+        page = client.get(page_url(run_id))
+        assert "This result needs a new analysis" in page.text and 'id="sr-rerun"' in page.text
+        assert client.get(f"{URL}/{run_id}/report.svg").json()["detail"]["code"] == "unsupported_result"
+    assert "NECTIN4" not in caplog.text
+
+
+def test_failed_conversion_is_503(harness, monkeypatch, caplog):
+    async def fail(*args):
+        raise ConversionFailed("The report could not be converted.")
+
+    monkeypatch.setattr(report_router, "convert", fail)
+    with TestClient(harness.app) as client:
+        run_id = upload(client)
+        wait_for(client, run_id, "done")
+        response = client.get(f"{URL}/{run_id}/report.pdf")
+        assert response.status_code == 503
+        assert response.json()["detail"]["code"] == "conversion_failed"
+        assert run_id in caplog.text and SAMPLE_ID not in caplog.text
+        assert client.get(f"{URL}/{run_id}/report.svg").status_code == 200
+
+
+def test_too_many_at_once_is_503_and_other_requests_go_on(harness, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    draw = report_router.render_svg
+
+    def slow(*args):
+        entered.set()
+        assert release.wait(60)
+        return draw(*args)
+
+    monkeypatch.setattr(report_router, "render_svg", slow)
+    monkeypatch.setattr(report_router, "Limiter",
+                        lambda make=report_router.Limiter: make(concurrency=1, waiting=0))
+    with TestClient(harness.app) as client:
+        run_id = upload(client)
+        wait_for(client, run_id, "done")
+        first = SimpleNamespace(response=None)
+        thread = threading.Thread(
+            target=lambda: setattr(first, "response", client.get(page_url(run_id))))
+        thread.start()
+        try:
+            assert entered.wait(60)
+            busy = client.get(page_url(run_id))  # answered while the other is drawn
+            assert busy.status_code == 503 and "Too many reports" in busy.text
+            refused = client.get(f"{URL}/{run_id}/report.svg")
+            assert refused.status_code == 503 and refused.headers["retry-after"]
+        finally:
+            release.set()
+            thread.join()
+        assert first.response.status_code == 200
+
+
+def test_no_identifiers_from_the_example_files():
+    """The layout examples hold patient data; only the placeholder may appear."""
+    sources = [*(ROOT / "src/expression_context/sample_report").rglob("*.py"),
+               ROOT / "docs/sample-report.md", *(ROOT / "tests").glob("*sample_report*.py"),
+               ROOT / "tests/expression_context_report_helpers.py"]
+    for path in sources:
+        assert set(re.findall(r"P-\d{7}-T\d\d", path.read_text())) <= {"P-0000000-T01"}, path

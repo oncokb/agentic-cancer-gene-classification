@@ -596,3 +596,10 @@
   gap: 8px;
   justify-content: flex-end;
 }
+
+.ec-samples-reason {
+  margin-top: 4px;
+  max-width: 240px;
+  color: var(--muted);
+  font-size: 12px;
+}
