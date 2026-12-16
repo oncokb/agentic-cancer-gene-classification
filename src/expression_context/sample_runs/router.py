@@ -57,6 +57,13 @@ DOWNLOAD_CHUNK_BYTES = 64 * 1024
 router = APIRouter(prefix=SAMPLES_PREFIX, tags=["expression-context"])
 
 
+def _refused(status_code: int, detail, headers: Optional[dict] = None) -> HTTPException:
+    """Every refusal of a sample route is no-store, like its answers: a shared
+    cache must not keep a 403 or 404 about a run."""
+    return HTTPException(status_code=status_code, detail=detail,
+                         headers={**(headers or {}), "Cache-Control": NO_STORE})
+
+
 async def require_sample_curator(request: Request) -> AuthenticatedUser:
     """A real, signed-in curator or admin.
 
@@ -66,26 +73,21 @@ async def require_sample_curator(request: Request) -> AuthenticatedUser:
     and status are re-checked here rather than through ``can_curate``, which
     also says yes whenever auth is disabled."""
     if not acgc_settings.auth_enabled:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Sample uploads require application sign-in (AUTH_ENABLED).",
-        )
-    user = await auth.require_auth(request)
+        raise _refused(status.HTTP_403_FORBIDDEN,
+                       "Sample uploads require application sign-in (AUTH_ENABLED).")
+    try:
+        user = await auth.require_auth(request)
+    except HTTPException as exc:  # signed out: same status, body and headers, plus no-store
+        raise _refused(exc.status_code, exc.detail, exc.headers) from exc
     if user.status != "active" or user.role not in CURATION_ROLES:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Curator privileges required for this action.",
-        )
+        raise _refused(status.HTTP_403_FORBIDDEN, "Curator privileges required for this action.")
     return user
 
 
 def get_samples_service(request: Request) -> SampleRunService:
     service = getattr(request.app.state, SAMPLES_STATE_ATTR, None)
     if service is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Sample uploads are not ready.",
-        )
+        raise _refused(status.HTTP_503_SERVICE_UNAVAILABLE, "Sample uploads are not ready.")
     return service
 
 
@@ -98,7 +100,7 @@ def require_same_origin(request: Request, user: AuthenticatedUser) -> None:
     fetch_site = request.headers.get("sec-fetch-site")
     if fetch_site is not None:
         if fetch_site != "same-origin":
-            raise HTTPException(403, "Cross-origin requests are forbidden.")
+            raise _refused(403, "Cross-origin requests are forbidden.")
         return
     expected = public_origin()
     origin = request.headers.get("origin")
@@ -111,24 +113,23 @@ def require_same_origin(request: Request, user: AuthenticatedUser) -> None:
             origin = None
     actual = parse_origin(origin) if origin else None
     if expected is None or actual != expected:
-        raise HTTPException(403, "Same-origin request evidence required.")
+        raise _refused(403, "Same-origin request evidence required.")
 
 
 def _readable(record: Optional[SampleRunRecord], user: AuthenticatedUser) -> SampleRunRecord:
     if record is None or not can_read_job(record.owner, user):
-        raise HTTPException(status_code=404, detail="Sample run not found.")
+        raise _refused(404, "Sample run not found.")
     return record
 
 
 def _check_run_id(run_id: str) -> None:
     if not RUN_ID_PATTERN.match(run_id):
-        raise HTTPException(status_code=404, detail="Sample run not found.")
+        raise _refused(404, "Sample run not found.")
 
 
 def _upload_error(status_code: int, detail) -> HTTPException:
     """Upload rejections carry a validation report: never cached."""
-    return HTTPException(status_code=status_code, detail=detail,
-                         headers={"Cache-Control": NO_STORE})
+    return _refused(status_code, detail)
 
 
 def _too_large(limit: int) -> HTTPException:
@@ -240,11 +241,11 @@ async def delete_sample(
     try:
         await service.delete(run_id)
     except SampleDeleteFailed as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="The sample's files could not be removed; the run is hidden and kept "
+        raise _refused(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "The sample's files could not be removed; the run is hidden and kept "
             "pending deletion, and removal will be retried. Try again later.",
-            headers={"Retry-After": "60"},
+            {"Retry-After": "60"},
         ) from exc
     return Response(status_code=status.HTTP_204_NO_CONTENT,
                     headers={"Cache-Control": NO_STORE})
@@ -262,7 +263,7 @@ async def download_normalized(
     disappeared, answers 404."""
     _check_run_id(run_id)
     record = _readable(await service.get(run_id), user)  # pending deletion → 404
-    not_found = HTTPException(status_code=404, detail="Sample file not found.")
+    not_found = _refused(404, "Sample file not found.")
     try:
         path = service.storage.resolve(record.normalized_path)
         handle = await asyncio.to_thread(open, path, "rb")

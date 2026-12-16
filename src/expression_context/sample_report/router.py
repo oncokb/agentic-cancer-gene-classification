@@ -35,6 +35,7 @@ from src.expression_context.sample_runs.models import SampleRunRecord
 from src.expression_context.sample_runs.router import (
     NO_STORE,
     _check_run_id,
+    _refused,
     _readable,
     get_samples_service,
     require_sample_curator,
@@ -78,7 +79,7 @@ async def _draw(record: SampleRunRecord, runner: SampleAnalysisRunner,
     """The report of the stored result, or why there is none. Needs a limiter slot."""
     found = await runner.read(record.run_id)
     if found is None:  # deleted since the caller was authorized
-        raise HTTPException(status_code=404, detail="Sample run not found.")
+        raise _refused(404, "Sample run not found.")
     _, stored, reason = found
     if stored is None:
         return Reason(*reason)
@@ -107,7 +108,10 @@ async def report_page(
     runner: SampleAnalysisRunner = Depends(get_runner),
     limiter: Limiter = Depends(get_limiter),
 ) -> Response:
-    redirect = await _login_redirect(request)
+    try:
+        redirect = await _login_redirect(request)
+    except HTTPException as exc:  # sessions unavailable
+        raise _refused(exc.status_code, exc.detail, exc.headers) from exc
     if redirect:
         redirect.headers["Cache-Control"] = NO_STORE
         return redirect
@@ -133,8 +137,7 @@ async def report_page(
 
 
 def _refuse(status_code: int, reason: Reason, **headers: str) -> HTTPException:
-    return HTTPException(status_code, {"code": reason.code, "message": reason.message},
-                         headers={"Cache-Control": NO_STORE, **headers})
+    return _refused(status_code, {"code": reason.code, "message": reason.message}, headers)
 
 
 async def _document(record: SampleRunRecord, kind: str, runner: SampleAnalysisRunner) -> bytes:

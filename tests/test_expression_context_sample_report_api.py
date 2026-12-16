@@ -9,14 +9,16 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from fastapi import FastAPI
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from src.config import settings as acgc_settings
 from src.expression_context import register_expression_context
 from src.expression_context import web
 from src.expression_context.sample_report import router as report_router
-from src.expression_context.sample_report.convert import ConversionFailed
+from src.expression_context.sample_report.convert import ConversionFailed, ReportBusy
 from tests.expression_context_analysis_helpers import write_bundle
 from tests.expression_context_helpers import (
     FakeLiteratureGate,
@@ -31,6 +33,7 @@ from tests.test_expression_context_sample_analysis_api import (
     upload,
     wait_for,
 )
+from src import auth
 from tests.test_expression_context_samples_api import ADMIN, CURATOR, OTHER, SAME_ORIGIN, URL, VIEWER
 
 pytestmark = [
@@ -65,6 +68,14 @@ class ReportHarness(Harness):
             return self.user
 
         monkeypatch.setattr(web, "get_request_user", request_user)
+
+        async def require_auth(request):
+            if self.user is None:  # as the real one answers a signed-out request
+                raise HTTPException(401, "Authentication required.",
+                                    headers={"WWW-Authenticate": "Bearer"})
+            return self.user
+
+        monkeypatch.setattr(auth, "require_auth", require_auth)
 
 
 @pytest.fixture
@@ -304,3 +315,63 @@ def test_no_identifiers_from_the_example_files():
                ROOT / "tests/expression_context_report_helpers.py"]
     for path in sources:
         assert set(re.findall(r"P-\d{7}-T\d\d", path.read_text())) <= {"P-0000000-T01"}, path
+
+
+class AlwaysBusy:
+    @asynccontextmanager
+    async def slot(self):
+        raise ReportBusy
+        yield
+
+
+def test_every_refusal_is_no_store(tmp_path, monkeypatch, bundle_dir):
+    """Errors are raised in the shared sample helpers, before any route sets a
+    header: they must be no-store there, for the older routes too."""
+    gate = Gate()
+    harness = ReportHarness(tmp_path, monkeypatch, bundle_dir, analyze=gate)
+    answers = []
+
+    def check(case, urls, *statuses):
+        for url, expected in zip(urls, statuses, strict=True):
+            response = client.get(url, follow_redirects=False)
+            answers.append((case, url, response.status_code))
+            assert response.status_code == expected, (case, url, response.text)
+            assert response.headers.get("cache-control") == "no-store", (case, url)
+
+    with TestClient(harness.app) as client:
+        try:
+            queued = upload(client)
+            gate.entered.wait(60)
+            waiting = upload(client)  # behind the first: queued
+            check("bad run id", every_url("not-a-run"), 404, 404, 404, 404)
+            check("missing run", every_url("0" * 32), 404, 404, 404, 404)
+            # The page tells a waiting run apart (200); downloads have no result yet.
+            check("no result yet", every_url(waiting), 200, 409, 409, 409)
+            setattr(harness.app.state, report_router.LIMITER_ATTR, AlwaysBusy())
+            check("busy", every_url(waiting), 503, 503, 503, 503)
+            delattr(harness.app.state, report_router.LIMITER_ATTR)
+            harness.user = None
+            check("signed out", every_url(waiting), 303, 401, 401, 401)
+            harness.user = VIEWER
+            check("viewer", every_url(waiting), 403, 403, 403, 403)
+            harness.user = OTHER
+            check("other curator", every_url(waiting), 404, 404, 404, 404)
+            harness.user = CURATOR
+            monkeypatch.setattr(acgc_settings, "auth_enabled", False)
+            check("auth disabled", every_url(waiting), 403, 403, 403, 403)
+            monkeypatch.setattr(acgc_settings, "auth_enabled", True)
+            # The older routes, through the same helpers.
+            older = [f"{URL}/{queued}", f"{URL}/{queued}/analysis"]
+            harness.user = VIEWER
+            check("viewer, older routes", older, 403, 403)
+            harness.user = OTHER
+            check("other curator, older routes", older, 404, 404)
+            harness.user = None
+            check("signed out, older routes", older, 401, 401)
+            harness.user = CURATOR
+            assert client.get(f"{URL}/{queued}").headers["cache-control"] == "no-store"
+        finally:
+            gate.release.set()
+        wait_for(client, waiting, "done")
+    # Status codes and bodies are those of the helpers, unchanged.
+    assert len(answers) == 38

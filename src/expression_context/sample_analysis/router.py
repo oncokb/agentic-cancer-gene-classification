@@ -19,6 +19,7 @@ from src.expression_context.sample_runs.router import (
     NO_STORE,
     _check_run_id,
     _readable,
+    _refused,
     get_samples_service,
     require_same_origin,
     require_sample_curator,
@@ -43,8 +44,7 @@ class AnalysisResponse(BaseModel):
 
 
 def _error(status_code: int, code: str, message: str) -> HTTPException:
-    return HTTPException(status_code, {"code": code, "message": message},
-                         headers={"Cache-Control": NO_STORE})
+    return _refused(status_code, {"code": code, "message": message})
 
 
 def get_runner(service: SampleRunService = Depends(get_samples_service)) -> SampleAnalysisRunner:
@@ -56,7 +56,7 @@ def get_runner(service: SampleRunService = Depends(get_samples_service)) -> Samp
 async def _respond(run_id: str, runner: SampleAnalysisRunner) -> AnalysisResponse:
     found = await runner.read(run_id)
     if found is None:  # deleted since the caller was authorized
-        raise HTTPException(status_code=404, detail="Sample run not found.")
+        raise _refused(404, "Sample run not found.")
     run_status, result, reason = found
     return AnalysisResponse(
         run_id=run_id, status=run_status, result=result,
