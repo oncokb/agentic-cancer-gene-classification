@@ -741,7 +741,7 @@ def _group_lines(context: _Context, group: LineageGroupScore) -> Dict[str, List[
     if group.near_threshold:
         details += wrap("Close to the cutoff for calling a program: read with care.", limit, 12)
     skipped = list(dict.fromkeys(s.marker.raw for s in group.skipped_markers))
-    other = wrap("Not scored, because RNA levels can't show them: " + "; ".join(skipped) + ".",
+    other = wrap("Named for this program but not scored as a gene: " + "; ".join(skipped) + ".",
                  limit, 11) if skipped else []
     return {"name": wrap(group.name, limit - 120, 15, "semibold"), "scores": lines,
             "details": details, "skipped": other}

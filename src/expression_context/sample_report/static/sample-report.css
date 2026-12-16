@@ -12,6 +12,8 @@
   gap: 10px 16px;
 }
 
+.sr-bar .api-keys-back { margin: 0; }
+
 .sr-use {
   margin: 0;
   padding: 2px 8px;
