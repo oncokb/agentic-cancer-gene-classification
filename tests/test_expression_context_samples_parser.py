@@ -934,3 +934,182 @@ def test_real_header_takes_precedence_over_leading_comment(comment, sep, header)
 def test_ineligible_comment_cannot_resolve_ambiguous_value_columns(comment):
     data = comment + table([(s, 7, TPM) for s in symbols()], sep=",")
     assert "Ambiguous value column" in rejected(data, "s.csv")
+
+@pytest.mark.parametrize("ordered", [True, False])
+@pytest.mark.parametrize("header", ["SAMPLE_ID", "sampleid", "sample_name"])
+def test_long_samples_are_selected(ordered, header):
+    rows = [(sample, gene, value) for gene in symbols(12)
+            for sample, value in [("P-0000000-T01-IM1", 100), ("P-0000001-T01-IM1", 200)]]
+    if ordered:
+        rows.sort()
+    data = table(rows, header=(header, "HUGO_SYMBOL", "TPM"))
+    kwargs = dict(min_genes=1, min_mapped_genes=1)
+    selected = parse(data, sample_id="P-0000000-T01-IM1", **kwargs)
+    single = parse(table([r for r in rows if r[0].endswith("IM1") and r[0].startswith("P-0000000")],
+                         header=(header, "HUGO_SYMBOL", "TPM")), **kwargs)
+    assert selected.values == single.values
+    assert selected.normalized == single.normalized
+    for identifier in (None, "P-0000002-T01-IM1"):
+        assert "none matches" in rejected(data, sample_id=identifier, **kwargs)
+    assert "sample_id_mismatch" in codes(parse(
+        table([rows[0]], header=(header, "HUGO_SYMBOL", "TPM")),
+        sample_id="P-0000002-T01-TG1", **kwargs))
+    assert "blank sample ID" in rejected(table([("", "GENE0", 1), rows[0]],
+                                               header=(header, "HUGO_SYMBOL", "TPM")), **kwargs)
+
+
+def test_many_samples_per_gene_are_not_mistaken_for_non_gene_column():
+    rows = [(f"P-{i:07d}-T01-IM1", gene, 100) for gene in symbols(12) for i in range(20)]
+    result = parse(table(rows, header=("SAMPLE_ID", "HUGO_SYMBOL", "TPM")),
+                   sample_id="P-0000000-T01-IM1", min_genes=1, min_mapped_genes=1)
+    assert len(result.values) == 12
+
+
+@pytest.mark.parametrize("header", ["Tumor_Sample_Barcode", "SAMPLE_DISPLAY_NAME",
+                                    "sample_barcode", "specimen_id"])
+def test_additional_sample_aliases_select_rows(header):
+    rows = [(f"P-{i:07d}-T01-IM1", gene, 100 * (i + 1))
+            for gene in symbols(20) for i in range(2)]
+    result = parse(table(rows, header=(header, "HUGO_SYMBOL", "TPM")),
+                   sample_id="P-0000000-T01-IM1", min_genes=1, min_mapped_genes=1)
+    assert result.values == {gene: 100 for gene in symbols(20)}
+
+
+@pytest.mark.parametrize("header", ["PATIENT_ID", "specimen", None])
+def test_unlabelled_multiple_samples_are_rejected(header):
+    rows = [(f"P-{i:07d}-T01-IM1", gene, 100 * (i + 1))
+            for gene in symbols(20) for i in range(2)]
+    names = (header, "HUGO_SYMBOL", "TPM") if header else None
+    message = rejected(table(rows, header=names), min_genes=1, min_mapped_genes=1)
+    assert "Genes repeat across rows" in message
+    assert "P-0000000" not in message
+
+
+def test_repeated_genes_without_other_columns_are_rejected():
+    rows = [(gene, value) for gene in symbols(20) for value in (100, 200)]
+    assert "Genes repeat across rows" in rejected(
+        table(rows, header=("gene", "TPM")), min_genes=1, min_mapped_genes=1)
+
+
+def test_selected_sample_with_another_splitting_column_is_rejected():
+    rows = [("P-0000000-T01-IM1", f"P-{i:07d}-T01-IM1", gene, 100)
+            for gene in symbols(20) for i in range(2)]
+    assert "Genes repeat across rows" in rejected(
+        table(rows, header=("SAMPLE_ID", "specimen", "HUGO_SYMBOL", "TPM")),
+        sample_id="P-0000000-T01-IM1", min_genes=1, min_mapped_genes=1)
+
+
+@pytest.mark.parametrize("label", ["sample", "sample_name"])
+@pytest.mark.parametrize("override", [None, "2"])
+def test_numeric_sample_label_is_value_column(label, override):
+    rows = [(gene, 100) for gene in symbols(20)]
+    result = parse(table(rows, header=("gene", label)), value_column=override,
+                   min_genes=1, min_mapped_genes=1)
+    assert result.values == dict(rows)
+    assert "value_column_not_tpm" in codes(result)
+
+
+def test_tpm_column_wins_over_numeric_sample_label():
+    rows = [(gene, 7, 100) for gene in symbols(20)]
+    assert "numeric sample-labelled" in rejected(
+        table(rows, header=("gene", "sample", "TPM")), min_genes=1, min_mapped_genes=1)
+
+
+@pytest.mark.parametrize("layout", ["two", "entrez", "gene_name", "length", "row", "specimen",
+                                    "PATIENT_ID", "strand", "biotype", "headerless", "transcript"])
+@pytest.mark.parametrize("second_count", [100, 49, 15])
+def test_repeated_genes_fail_closed_for_multiple_samples(layout, second_count):
+    rows = []
+    for i, gene in enumerate(symbols(100)):
+        for sample in range(2 if i < second_count else 1):
+            value = 50 if sample == 0 else 150
+            extra = {"entrez": 100000 + i, "gene_name": f"NAME{i}", "length": 1000 + i,
+                     "row": i, "specimen": f"SPEC{sample}", "PATIENT_ID": f"PAT{sample}",
+                     "strand": "+" if i < 60 else "-", "biotype": "coding", "headerless": f"S{sample}",
+                     "transcript": f"ENST{i:011d}"}.get(layout)
+            rows.append((gene, value) if extra is None else (gene, value, extra))
+    headers = {"entrez": "Entrez_ID", "gene_name": "gene_name", "length": "length", "row": "row",
+               "specimen": "specimen", "PATIENT_ID": "PATIENT_ID", "strand": "strand", "biotype": "biotype",
+               "transcript": "transcript_id"}
+    header = None if layout == "headerless" else (("gene_id", "TPM") if layout == "two" else
+                                                   ("gene_id", "TPM", headers[layout]))
+    message = rejected(table(rows, header=header), min_genes=1, min_mapped_genes=1)
+    assert "Genes repeat across rows" in message
+
+
+@pytest.mark.parametrize("extra", [None, "canonical", "strand", "transcript_biotype", "SAMPLE_ID"])
+@pytest.mark.parametrize("accessions", [False, True])
+def test_transcript_rows_are_summed(extra, accessions):
+    rows = []
+    for i, gene in enumerate(symbols(20)):
+        for j in range(2):
+            transcript = f"ENST{i*2+j:011d}" if accessions else f"TX{i}_{j}"
+            row = [gene, 50, transcript]
+            if extra:
+                row.append("P-0000000-T01-IM1" if extra == "SAMPLE_ID" else "flag")
+            rows.append(row)
+    header = ["gene", "TPM", "unknown" if accessions else "transcript_id"] + ([extra] if extra else [])
+    result = parse(table(rows, header=header), sample_id="P-0000000-T01-IM1",
+                   min_genes=1, min_mapped_genes=1)
+    assert result.values == dict.fromkeys(symbols(20), 100)
+
+
+def test_five_percent_duplicates_are_summed():
+    rows = [(gene, 50) for gene in symbols(100)] + [(gene, 150) for gene in symbols(5)]
+    result = parse(table(rows, header=("gene", "TPM")), min_genes=1, min_mapped_genes=1)
+    assert result.values["GENE0"] == 200 and result.values["GENE5"] == 50
+
+
+def test_replicates_under_single_sample_id_rejected():
+    rows = [("P-0000000-T01-IM1", gene, value) for gene in symbols(20) for value in (50, 150)]
+    assert "Genes repeat across rows" in rejected(table(rows, header=("SAMPLE_ID", "gene", "TPM")),
+                                                 min_genes=1, min_mapped_genes=1)
+
+
+@pytest.mark.parametrize("value_header", ["TPM", "id"])
+def test_sample_label_can_be_gene_column(value_header):
+    rows = [(gene, 100) for gene in symbols(20)]
+    result = parse(table(rows, header=("sample", value_header)), min_genes=1, min_mapped_genes=1)
+    assert result.values == dict(rows)
+
+
+def test_sample_id_takes_priority_over_sample_name():
+    rows = [(f"P-{i:07d}-T01-IM1", f"P-{i:07d}-T01-TG1", gene, 50 + 100*i)
+            for gene in symbols(20) for i in range(2)]
+    result = parse(table(rows, header=("SAMPLE_ID", "SAMPLE_NAME", "gene", "TPM")),
+                   sample_id="P-0000000-T01-IM1", min_genes=1, min_mapped_genes=1)
+    assert result.values == dict.fromkeys(symbols(20), 50)
+
+
+def test_sample_ids_cannot_be_overridden_as_genes():
+    rows = [(f"P-{i:07d}-T01-IM1", gene, 100) for i, gene in enumerate(symbols(20))]
+    assert "sample identifiers" in rejected(table(rows, header=("SAMPLE_ID", "gene", "TPM")),
+                                            gene_column="SAMPLE_ID", min_genes=1, min_mapped_genes=1)
+
+
+@pytest.mark.parametrize("bad_count,accepted", [(2, True), (3, False)])
+def test_transcript_uniqueness_threshold(bad_count, accepted):
+    rows = [(gene, 50, f"TX{i}_{j}") for i, gene in enumerate(symbols(100)) for j in range(2)]
+    rows = [(gene, value, "" if i < bad_count else transcript)
+            for i, (gene, value, transcript) in enumerate(rows)]
+    data = table(rows, header=("gene", "TPM", "transcript_id"))
+    if accepted:
+        assert parse(data, gene_column="gene", min_genes=1, min_mapped_genes=1).values["GENE0"] == 100
+    else:
+        assert "Genes repeat across rows" in rejected(data, gene_column="gene", min_genes=1, min_mapped_genes=1)
+
+
+@pytest.mark.parametrize("labelled", [False, True])
+def test_transcript_gene_id_retains_main_column_choice(labelled):
+    gene_ids = [f"ENSG{i:011d}" for i in range(20)]
+    rows = [(gene_id, f"GENE{i}", f"ENST{i*3+j:011d}", 50)
+            for i, gene_id in enumerate(gene_ids) for j in range(3)]
+    header = ("gene_id", "gene_name", "transcript_id", "TPM")
+    if labelled:
+        rows = [(*row, "P-0000000-T01-IM1") for row in rows]
+        header += ("SAMPLE_ID",)
+    mapped = mapper(20, ensembl={gene_id: (f"GENE{i}",) for i, gene_id in enumerate(gene_ids)})
+    result = parse(table(rows, header=header),
+                   m=mapped, min_genes=1, min_mapped_genes=1)
+    assert result.report.gene_column == "gene_id"
+    assert result.normalized == dict.fromkeys(symbols(20), 150)

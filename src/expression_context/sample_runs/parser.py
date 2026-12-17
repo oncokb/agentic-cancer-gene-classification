@@ -32,6 +32,9 @@ comment can supply a TPM-labelled header.
 - **Value column**: among numeric columns that are not identifier columns,
   the one whose header has the token ``tpm`` (``TPM``, ``TPM_1``, not
   ``TPM1``); otherwise the single one. Several candidates → rejected.
+- **Repeated genes**: more than 10% repeated distinct genes require a
+  transcript ID column with at most 1% blank or repeated transcript IDs.
+  Otherwise the file is rejected because it may contain multiple samples.
 - **Values** are validated before the identifier is looked at: numeric,
   finite, non-negative, or the file is rejected. Rows whose identifier is not
   valid for the column's type are then skipped (warning). Duplicate genes are
@@ -115,6 +118,11 @@ _OTHER_HEADERS = {
     "length", "effective_length", "efflength", "eff_length", "effectivelength",
     "transcript_id(s)", "transcript_ids", "transcript_id", "value", "expression", "description",
 }
+_SAMPLE_HEADERS = {"sample_id", "sampleid", "sample", "sample_name", "sample_display_name",
+                   "tumor_sample_barcode", "sample_barcode", "specimen_id"}
+_TRANSCRIPT_HEADERS = {"transcriptid", "transcript", "transcriptname", "txid", "targetid",
+                       "isoformid", "enst"}
+_TRANSCRIPT_ACCESSION = re.compile(r"(?:ENS[A-Z]*T\d+|(?:NM|NR|XM|XR)_\d+)(?:\.\d+)?\Z", re.I)
 _TYPE_PREFERENCE = {"symbol": 3, "ensembl": 2, "entrez": 1}
 
 
@@ -473,6 +481,17 @@ def _gene_candidates(
         for id_type in _id_types(col, name, names is None):
             found.append(_Candidate(col, id_type, _header_tier(name, id_type),
                                     _coverage(col, id_type, mapper)))
+    # Gene-sorted cohorts can repeat each gene thousands of times in the
+    # profile. Only fall back to a repeated symbol column when the normal
+    # rules found no labelled gene candidate, preserving main's ranking.
+    if (names and any(_header_key(name) in _SAMPLE_HEADERS for name in names)
+            and not any(candidate.tier for candidate in found)):
+        for col in cols:
+            name = names[col.index]
+            if (col.index != exclude and _header_tier(name, "symbol") > 0
+                    and col.symbol >= 0.9 and col.unique < 0.5):
+                found.append(_Candidate(col, "symbol", _header_tier(name, "symbol"),
+                                        _coverage(col, "symbol", mapper)))
     found.sort(key=lambda c: c.score, reverse=True)
     return found
 
@@ -646,6 +665,7 @@ def parse_expression_file(
     limits: ParseLimits = ParseLimits(),
     gene_column: Optional[str] = None,
     value_column: Optional[str] = None,
+    sample_id: Optional[str] = None,
 ) -> ParsedSample:
     """Parse, validate and normalize; raises ``SampleFileError`` on rejection.
     ``gene_column`` / ``value_column`` (a header name or a 1-based index)
@@ -756,6 +776,42 @@ def parse_expression_file(
         for i, name in enumerate(names_for_layout or [""] * width)
     ]
     data_prefix = prefix[1:] if has_header else prefix
+    sample_columns = [
+        i for i, name in enumerate(names_for_layout or [])
+        if i not in {layout.gene.index, layout.value.index} and _header_key(name) in _SAMPLE_HEADERS
+    ]
+    if override["gene"] is not None and layout.gene.values and all(
+        re.fullmatch(r".+-T\d+-(?:IM|TG|IH|AS|RS)\d+", value, re.I)
+        for value in layout.gene.values
+    ):
+        raise _reject("The selected gene column contains sample identifiers, not genes.", **fields)
+    if len(sample_columns) > 1:
+        exact = [i for i in sample_columns if _header_key(names[i]) == "sample_id"]
+        if len(exact) != 1:
+            raise _reject("Multiple labelled sample columns; provide one.", **fields)
+        sample_columns = exact
+    selected_sample = None
+    sample_index = sample_columns[0] if sample_columns else None
+    if sample_index is not None and cols[sample_index].numeric_or_missing >= 0.99:
+        raise _reject("A numeric sample-labelled column is ambiguous; label the sample IDs clearly.", **fields)
+    if sample_index is not None:
+        ids = set()
+        for line_no, row in chain(data_prefix, records):
+            if len(row) == width:
+                identifier = row[sample_index].strip()
+                if not identifier:
+                    raise _reject(f"line {line_no}: blank sample ID.", **fields)
+                ids.add(identifier)
+        if len(ids) > 1:
+            if not sample_id or sample_id.strip() not in ids:
+                raise _reject(f"Found {len(ids)} samples; none matches the form sample ID.", **fields)
+            selected_sample = sample_id.strip()
+        elif ids:
+            selected_sample = next(iter(ids))
+        records = _records(text, delimiter, limits)
+        if has_header:
+            next(records, None)
+        data_prefix = []
     gene_col, id_type, value_col = layout.gene, layout.id_type, layout.value
     gene_name, value_name = names[gene_col.index], names[value_col.index]
     fields.update(gene_column=gene_name[:MAX_LABEL_CHARS], gene_id_type=id_type,
@@ -777,6 +833,12 @@ def parse_expression_file(
             message=f"Value column {value_name!r} is not labelled TPM; treated as TPM{hint}.",
         ))
 
+    if sample_index is not None and selected_sample and sample_id and selected_sample != sample_id.strip():
+        warnings.append(ValidationWarning(
+            code="sample_id_mismatch",
+            message="The file's sample ID differs from the form sample ID; check the pairing.",
+        ))
+
     errors: List[str] = []
     n_errors = 0
 
@@ -791,6 +853,9 @@ def parse_expression_file(
 
     values: Dict[str, float] = {}
     duplicates = skipped = par_y = n_rows = 0
+    repeated_genes: set[str] = set()
+    other_columns = [i for i in range(width)
+                     if i not in {gene_col.index, value_col.index, sample_index}]
     try:
         for line_no, row in chain(data_prefix, records):
             n_rows += 1
@@ -798,6 +863,9 @@ def parse_expression_file(
                 raise _reject(f"More than {limits.max_rows} data rows.", **fields)
             if len(row) != width:
                 error_at(line_no, f"expected {width} columns, found {len(row)}")
+                continue
+            if sample_index is not None and row[sample_index].strip() != selected_sample:
+                n_rows -= 1
                 continue
             raw_id, raw_value = row[gene_col.index], row[value_col.index]
             # The value is validated first: a bad value is an error even on a
@@ -820,6 +888,7 @@ def parse_expression_file(
                     skipped += 1
                 continue
             if key in values:
+                repeated_genes.add(key)
                 duplicates += 1
                 total_for_key = values[key] + value
                 if not math.isfinite(total_for_key):
@@ -838,6 +907,42 @@ def parse_expression_file(
     if n_errors:
         more = f" (and {n_errors - len(errors)} more)" if n_errors > len(errors) else ""
         raise _reject(*(errors[:-1] + [errors[-1] + more]), **fields)
+    if values and 10 * len(repeated_genes) > len(values):
+        summed_rows = len(values) + duplicates
+        explained = False
+        for index in other_columns:
+            labelled = (names_for_layout is not None and
+                        re.sub(r"[^a-z0-9]", "", names[index].lower()) in _TRANSCRIPT_HEADERS)
+            seen_transcripts: set[str] = set()
+            invalid = non_accessions = 0
+            transcript_records = _records(text, delimiter, limits)
+            if has_header:
+                next(transcript_records, None)
+            for _, row in transcript_records:
+                if len(row) != width or (sample_index is not None and
+                                         row[sample_index].strip() != selected_sample):
+                    continue
+                key, _ = _gene_key(row[gene_col.index], id_type)
+                if key is None:
+                    continue
+                transcript = row[index].strip()
+                if not transcript or transcript in seen_transcripts:
+                    invalid += 1
+                else:
+                    seen_transcripts.add(transcript)
+                if not _TRANSCRIPT_ACCESSION.fullmatch(transcript):
+                    non_accessions += 1
+                if invalid * 100 > summed_rows or (not labelled and non_accessions * 20 > summed_rows):
+                    break
+            if invalid * 100 <= summed_rows and (labelled or non_accessions * 20 <= summed_rows):
+                explained = True
+                break
+        if not explained:
+            raise _reject(
+                "Genes repeat across rows; the file may hold several samples or several rows per gene. "
+                "Label the sample column SAMPLE_ID, include a transcript_id column for transcript-level "
+                "data, or upload one row per gene.", **fields
+            )
     if len(values) < min_genes:
         raise _reject(
             f"Only {len(values)} distinct genes; at least {min_genes} are required for a "

@@ -102,3 +102,6 @@ and restart: the API routes, the page and its nav tab disappear, and no
 outbound calls (GitHub included) are made; the tables, if created, are left
 untouched. To roll back to an earlier bundle without disabling, set
 `EXPRESSION_CONTEXT_PINNED_BUNDLE_TAG` to that release tag.
+
+The sample upload feature also includes `sample_runs/extract_cohort.py` and
+`tests/test_expression_context_cohort_extract.py` for offline cohort extraction.
