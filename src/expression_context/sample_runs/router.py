@@ -223,13 +223,14 @@ async def upload_sample(
 async def list_samples(
     response: Response,
     limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     all: bool = Query(default=False),
     user: AuthenticatedUser = Depends(require_sample_curator),
     service: SampleRunService = Depends(get_samples_service),
 ) -> SampleRunList:
     """The caller's runs, newest first; admins see everyone's with ``all=true``."""
     owner = None if (user.role == "admin" and all) else job_owner(user)
-    records = await service.list(owner, limit=limit)
+    records = await service.list(owner, limit=limit, offset=offset)
     response.headers["Cache-Control"] = NO_STORE
     return SampleRunList(runs=[summary_of(r) for r in records if can_read_job(r.owner, user)])
 
