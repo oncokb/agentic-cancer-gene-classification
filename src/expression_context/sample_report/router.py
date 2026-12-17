@@ -34,6 +34,7 @@ from src.expression_context.sample_report.svg import stylesheet_csp_hash
 from src.expression_context.sample_runs.models import SampleRunRecord
 from src.expression_context.sample_runs.router import (
     NO_STORE,
+    NoStoreRoute,
     _check_run_id,
     _refused,
     _readable,
@@ -56,7 +57,7 @@ UNSUPPORTED = Reason("unsupported_result",
                      "It was made by another version of the analysis and can't be shown.")
 LIMITER_ATTR = "expression_context_report_limiter"
 
-router = APIRouter(prefix=SAMPLES_PREFIX, tags=["expression-context"])
+router = APIRouter(prefix=SAMPLES_PREFIX, tags=["expression-context"], route_class=NoStoreRoute)
 page_router = APIRouter(prefix=page.PAGE_PREFIX, include_in_schema=False)
 
 

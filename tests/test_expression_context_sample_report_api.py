@@ -32,6 +32,7 @@ from tests.test_expression_context_sample_analysis_api import (
     SAMPLE_ID,
     Gate,
     Harness,
+    _attach_dna,
     upload,
     wait_for,
 )
@@ -111,7 +112,6 @@ def test_page_and_downloads(harness, caplog):
             assert f'href="{URL}/{run_id}/report.{kind}"' in page.text
             if kind == "svg":
                 assert response.text.strip() in page.text  # the same document
-        assert client.get(f"{URL}/{run_id}/report.exe").status_code == 422
     assert SAMPLE_ID not in caplog.text
 
 
@@ -406,3 +406,75 @@ def test_tampered_bundle(tmp_path, monkeypatch, bundle_dir, caplog):
         svg = client.get(f"{URL}/{run_id}/report.svg").text
         assert "Reference data unavailable" in svg and "NECTIN4" in svg
     assert "rejected" in caplog.text and SAMPLE_ID not in caplog.text
+
+
+def test_dna_leaves_the_report_unchanged(harness):
+    """DNA is not in the report: attaching, replacing or removing it changes no byte."""
+    with TestClient(harness.app) as client:
+        run_id = upload(client)
+        wait_for(client, run_id, "done")
+
+        def documents():
+            answers = [client.get(url) for url in every_url(run_id)]
+            assert [a.status_code for a in answers] == [200] * 4
+            return [a.content for a in answers]
+
+        before = documents()
+        for dna in ("SYN-DNA-1", "SYN-DNA-2"):
+            _attach_dna(client, f"{URL}/{run_id}", dna)
+            assert documents() == before
+        assert client.delete(f"{URL}/{run_id}/impact", headers=SAME_ORIGIN).status_code == 204
+        assert documents() == before
+
+
+def test_deleting_a_run_removes_analysis_dna_and_report(harness):
+    with TestClient(harness.app) as client:
+        run_id = upload(client)
+        wait_for(client, run_id, "done")
+        _attach_dna(client, f"{URL}/{run_id}")
+        urls = [f"{URL}/{run_id}", f"{URL}/{run_id}/analysis", f"{URL}/{run_id}/impact",
+                *every_url(run_id)]
+        assert [client.get(url).status_code for url in urls] == [200] * 7
+        assert client.delete(f"{URL}/{run_id}", headers=SAME_ORIGIN).status_code == 204
+        for url in urls:
+            response = client.get(url)
+            assert response.status_code == 404, url
+            assert response.headers["cache-control"] == "no-store", url
+        assert not (harness.dir / run_id).exists() and run_id not in harness.store.runs
+
+
+def test_refusals_across_dna_sample_and_report_routes_are_no_store(harness, monkeypatch):
+    def check(expected, method, url, **kwargs):
+        response = client.request(method, url, follow_redirects=False, **kwargs)
+        assert response.status_code == expected, (method, url, response.text)
+        assert response.headers.get("cache-control") == "no-store", (method, url)
+        return response
+
+    with TestClient(harness.app) as client:
+        run_id = upload(client)
+        wait_for(client, run_id, "done")
+        run = f"{URL}/{run_id}"
+        reads = [run, f"{run}/analysis", f"{run}/impact", f"{run}/normalized.tsv.gz",
+                 f"{run}/report.svg"]
+        writes = [("DELETE", run), ("POST", f"{run}/analysis"), ("PUT", f"{run}/impact"),
+                  ("DELETE", f"{run}/impact")]
+        check(404, "GET", f"{run}/impact")  # nothing attached
+        check(404, "DELETE", f"{run}/impact", headers=SAME_ORIGIN)
+        check(422, "PUT", f"{run}/impact", headers=SAME_ORIGIN, content=b"x")
+        check(422, "POST", URL, headers=SAME_ORIGIN, content=b"x")
+        for method, url in writes:  # no same-origin evidence
+            check(403, method, url)
+        for user, status in ((None, 401), (VIEWER, 403), (OTHER, 404)):
+            harness.user = user
+            for url in reads:
+                check(status, "GET", url)
+            for method, url in writes:
+                check(status, method, url, headers=SAME_ORIGIN)
+        harness.user = CURATOR
+        # Values refused by FastAPI itself keep its usual body.
+        for url, where in ((f"{run}/report.exe", ["path", "kind"]),
+                           (f"{URL}?limit=0", ["query", "limit"])):
+            assert check(422, "GET", url).json()["detail"][0]["loc"] == where
+        monkeypatch.setattr(harness.app.state, "expression_context_samples", None)
+        for url in (*reads, page_url(run_id)):
+            check(503, "GET", url)

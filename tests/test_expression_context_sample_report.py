@@ -902,6 +902,7 @@ def test_a_worker_that_starts_after_its_app_ended_exits(tmp_path):
     fifo = tmp_path / "gate"
     os.mkfifo(fifo)
     read, write = os.pipe()  # the worker's stdin, kept open: it would wait forever
+    read_open = True
     worker = None
     try:
         app = subprocess.run([sys.executable, "-c", HELD, str(fifo), str(convert.WORKER), str(read)],
@@ -909,6 +910,7 @@ def test_a_worker_that_starts_after_its_app_ended_exits(tmp_path):
                              pass_fds=(read,), timeout=60, check=True)
         worker = int(app.stdout)
         os.close(read)
+        read_open = False  # its number may be reused, by the gate for one
         assert not _gone(worker)  # held at the gate, its app gone
         deadline = time.monotonic() + 60
         while True:  # open the gate once the worker waits at it: no fixed sleep
@@ -927,8 +929,6 @@ def test_a_worker_that_starts_after_its_app_ended_exits(tmp_path):
     finally:
         if worker is not None and not _gone(worker):
             os.kill(worker, signal.SIGKILL)
-        for fd in (read, write):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        if read_open:
+            os.close(read)
+        os.close(write)

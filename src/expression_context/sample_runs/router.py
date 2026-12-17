@@ -14,7 +14,10 @@ from typing import Iterator, Optional
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import Response, StreamingResponse
+from fastapi.routing import APIRoute
 from starlette.background import BackgroundTask
 
 from src import auth
@@ -54,7 +57,24 @@ FORM_OVERHEAD_BYTES = 64 * 1024
 NO_STORE = "no-store"
 DOWNLOAD_CHUNK_BYTES = 64 * 1024
 
-router = APIRouter(prefix=SAMPLES_PREFIX, tags=["expression-context"])
+
+class NoStoreRoute(APIRoute):
+    """FastAPI's own 422 for an invalid path or query value, with the same body
+    but no-store like every other refusal."""
+
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def handle(request: Request) -> Response:
+            try:
+                return await handler(request)
+            except RequestValidationError as exc:
+                raise _refused(422, jsonable_encoder(exc.errors())) from exc
+
+        return handle
+
+
+router = APIRouter(prefix=SAMPLES_PREFIX, tags=["expression-context"], route_class=NoStoreRoute)
 
 
 def _refused(status_code: int, detail, headers: Optional[dict] = None) -> HTTPException:
