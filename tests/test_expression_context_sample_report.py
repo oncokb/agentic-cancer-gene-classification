@@ -616,7 +616,8 @@ def test_the_converter_writes_no_file(tmp_path):
     env = {"TMPDIR": str(places["tmp"]), "TEMP": str(places["tmp"]), "HOME": str(places["home"]),
            "XDG_CACHE_HOME": str(places["cache"])}
     for kind in ("pdf", "png"):
-        out = subprocess.run([sys.executable, "-I", str(convert.WORKER), kind, "72"],
+        out = subprocess.run([sys.executable, "-I", str(convert.WORKER), kind, "72",
+                              str(os.getpid())],
                              input=report.svg, capture_output=True, cwd=places["cwd"], env=env,
                              timeout=120, check=True).stdout
         assert out[:4] in (b"%PDF", b"\x89PNG")
@@ -879,3 +880,55 @@ def test_long_symbols_stay_readable():
     assert all(min(v) >= 11 for k, v in sizes.items() if k in {"TACSTD2", "ERBB2", "CEACAM5"})
     longest = "W" * 64  # the longest symbol the upload parser accepts
     assert svg.width(longest, svg.shrink(longest, 100, 12)) <= 100
+
+
+HELD = """
+import os, subprocess, sys
+fifo, worker, stdin = sys.argv[1], sys.argv[2], int(sys.argv[3])
+# The worker's process waits at the gate, then becomes the worker. This process
+# is its parent and the "app": it gives its own pid, as convert() does, and ends.
+gate = ("import os, sys; open(sys.argv[1], 'rb').read(1); "
+        "os.execv(sys.executable, [sys.executable, '-I', *sys.argv[2:]])")
+child = subprocess.Popen([sys.executable, "-c", gate, fifo, worker, "png", "72", str(os.getpid())],
+                         stdin=stdin, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         pass_fds=(stdin,))
+print(child.pid, flush=True)
+"""
+
+
+def test_a_worker_that_starts_after_its_app_ended_exits(tmp_path):
+    """The app can end between spawning the worker and the worker's first line;
+    the worker, by then another process's child, must still notice."""
+    fifo = tmp_path / "gate"
+    os.mkfifo(fifo)
+    read, write = os.pipe()  # the worker's stdin, kept open: it would wait forever
+    worker = None
+    try:
+        app = subprocess.run([sys.executable, "-c", HELD, str(fifo), str(convert.WORKER), str(read)],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                             pass_fds=(read,), timeout=60, check=True)
+        worker = int(app.stdout)
+        os.close(read)
+        assert not _gone(worker)  # held at the gate, its app gone
+        deadline = time.monotonic() + 60
+        while True:  # open the gate once the worker waits at it: no fixed sleep
+            try:
+                gate = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                break
+            except OSError:  # no reader yet
+                assert not _gone(worker) and time.monotonic() < deadline
+                time.sleep(0.02)
+        os.write(gate, b"x")
+        os.close(gate)
+        deadline = time.monotonic() + 30
+        while not _gone(worker) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert _gone(worker), "the worker outlived its app"
+    finally:
+        if worker is not None and not _gone(worker):
+            os.kill(worker, signal.SIGKILL)
+        for fd in (read, write):
+            try:
+                os.close(fd)
+            except OSError:
+                pass

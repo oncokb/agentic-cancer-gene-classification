@@ -1,6 +1,6 @@
 """Child process of ``convert``: SVG on stdin, PDF or PNG on stdout.
 
-Run as ``python -I convert_worker.py pdf|png <pixels per inch>``. It imports
+Run as ``python -I convert_worker.py pdf|png <pixels per inch> <parent pid>``. It imports
 nothing of the app, reads no file but the bundled fonts, and writes none: the SVG
 holds patient-derived data. Typst has no network access without packages, and the
 fixed document below asks for none.
@@ -23,15 +23,22 @@ CPU_SECONDS = 120
 MEMORY_BYTES = 4 * 1024 ** 3
 
 
-def die_with_parent() -> None:
+def die_with_parent(parent: int) -> None:
     """End when the app does. A forced shutdown can end the app before it can
-    kill this process (uvicorn re-raises the signal before tasks are cancelled)."""
-    parent = os.getppid()
+    kill this process (uvicorn re-raises the signal before tasks are cancelled).
+
+    ``parent`` is the app's pid as the app gave it: if the app ended before this
+    ran, this process already has another parent, and ``getppid`` alone would
+    take that one for the app."""
+    if os.getppid() != parent:
+        os._exit(1)
     if sys.platform == "linux":  # the kernel does it, even while Typst holds the GIL
         import ctypes
         import signal
 
         ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+        if os.getppid() != parent:  # ended before prctl took effect
+            os._exit(1)
 
     def watch() -> None:
         while os.getppid() == parent:
@@ -39,13 +46,11 @@ def die_with_parent() -> None:
         os._exit(1)
 
     threading.Thread(target=watch, daemon=True).start()
-    if os.getppid() != parent:  # gone before the above took effect
-        os._exit(1)
 
 
 def main() -> None:
-    kind, ppi = sys.argv[1], float(sys.argv[2])
-    die_with_parent()
+    kind, ppi, parent = sys.argv[1], float(sys.argv[2]), int(sys.argv[3])
+    die_with_parent(parent)
     if sys.platform == "linux":
         import resource
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import os
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -62,8 +63,10 @@ async def convert(svg: bytes, kind: Literal["pdf", "png"], height: float, *,
                   timeout: float = TIMEOUT_SECONDS) -> bytes:
     if len(svg) > MAX_SVG_BYTES:
         raise ConversionFailed("The report is too large to convert.")
+    # Spawned on the event-loop thread, which outlives it (PR_SET_PDEATHSIG follows that thread).
     process = await asyncio.create_subprocess_exec(
         sys.executable, "-I", str(WORKER), kind, f"{BASE_PPI * png_scale(height):.3f}",
+        str(os.getpid()),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL, env={},
     )
