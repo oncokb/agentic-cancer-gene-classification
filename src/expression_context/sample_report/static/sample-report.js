@@ -154,3 +154,147 @@ if (typeof document !== "undefined" && document.getElementById("explorer")) {
   cohort.onchange = () => lookup(symbol.value);
   lookup();
 }
+
+function sortValue(text) {
+  const first = text.split(" | ")[0].replaceAll(",", "").replace(/^[<>]/, "");
+  return first && Number.isFinite(Number(first)) ? Number(first) : text;
+}
+
+function enhanceReport(source) {
+  const grid = source.parentElement;
+  const ns = source.namespaceURI;
+  function item(parent, tag, text, cls) {
+    const node = document.createElement(tag);
+    if (text) node.textContent = text;
+    if (cls) node.className = cls;
+    parent.append(node);
+    return node;
+  }
+  function action(parent, text, callback) {
+    const button = item(parent, "button", text, "sr-button");
+    button.onclick = callback;
+    return button;
+  }
+  function targets(panel) {
+    const [columns, ...rows] = JSON.parse(panel.dataset.values);
+    const wrap = item(grid, "div", "", "sr-wide sr-scroll");
+    wrap.tabIndex = 0;
+    const table = item(wrap, "table");
+    item(table, "caption", "Select a column to sort targets");
+    const header = item(item(table, "thead"), "tr");
+    const body = item(table, "tbody");
+    function draw() {
+      body.replaceChildren();
+      for (const row of rows) {
+        const tr = item(body, "tr");
+        row.forEach((value, index) => item(tr, index === 1 ? "th" : "td", value));
+      }
+    }
+    columns.forEach((name, index) => {
+      const th = item(header, "th");
+      th.scope = "col";
+      action(th, name, () => {
+        const asc = th.getAttribute("aria-sort") !== "ascending";
+        for (const cell of header.cells) cell.removeAttribute("aria-sort");
+        th.setAttribute("aria-sort", asc ? "ascending" : "descending");
+        rows.sort((a,b) => {
+          const left = sortValue(a[index]), right = sortValue(b[index]);
+          if (typeof left !== typeof right) return typeof left === "number" ? -1 : 1;
+          return (asc ? 1 : -1) * (typeof left === "number" ? left-right : left.localeCompare(right));
+        });
+        draw();
+      });
+    });
+    draw();
+  }
+  function mapControls(panel, box, svg) {
+    const controls = item(box, "div", "", "sr-map");
+    const select = item(controls, "select");
+    select.setAttribute("aria-label", "Highlight cohort");
+    select.add(new Option("All cohorts", ""));
+    const label = item(controls, "label");
+    const filter = item(label, "input");
+    filter.type = "checkbox";
+    label.append(" Hide others");
+    const paths = [...panel.querySelectorAll("[data-cohort]")];
+    const status = item(controls, "output", "All cohorts");
+    function highlight(active) {
+      status.textContent = active || "All cohorts";
+      for (const path of paths) {
+        const muted = active && active !== path.dataset.cohort;
+        path.setAttribute("opacity", muted ? (filter.checked ? "0" : "0.12") : "1");
+        path.setAttribute("pointer-events", muted && filter.checked ? "none" : "stroke");
+      }
+    }
+    for (const path of paths) {
+      select.add(new Option(path.dataset.cohort, path.dataset.cohort));
+      path.onpointerenter = () => highlight(path.dataset.cohort);
+      path.onpointerleave = () => highlight(select.value);
+      path.onclick = () => { select.value = path.dataset.cohort; highlight(select.value); };
+    }
+    filter.onchange = select.onchange = () => highlight(select.value);
+    let scale = 1;
+    function zoom(delta) {
+      scale = Math.min(4, Math.max(1, scale + delta));
+      svg.setAttribute("width", scale * 100 + "%");
+    }
+    action(controls, "Zoom in", () => zoom(0.5));
+    action(controls, "Zoom out", () => zoom(-0.5));
+    controls.append(status);
+  }
+  const children = [...source.children];
+  grid.classList.add("sr-grid");
+  source.remove();
+  let paragraph, facts, fact;
+  for (const node of children) {
+    const tag = node.localName;
+    if (tag === "style") { document.head.append(node); continue; }
+    if (tag === "text") {
+      const size = Number(node.getAttribute("font-size"));
+      if (!facts && node.textContent === "Sample ID") facts = item(grid, "dl", "", "sr-wide sr-facts");
+      if (facts && !grid.querySelector("section")) {
+        if (size === 11) {
+          const field = item(facts, "div");
+          item(field, "dt", node.textContent);
+          fact = item(field, "dd");
+        } else fact.append(node.textContent + " ");
+        continue;
+      }
+      const heading = size >= 15;
+      if (heading || size === 11 || !paragraph) {
+        paragraph = item(grid, heading ? "h2" : "p", "", "sr-wide");
+        if (size === 11) paragraph.classList.add("sr-label");
+      }
+      if (size !== 11 && paragraph.classList.contains("sr-label")) {
+        paragraph = item(grid, "p", "", "sr-wide");
+      }
+      paragraph.append(node.textContent + " ");
+      if (heading) paragraph = null;
+      continue;
+    }
+    if (tag !== "g") continue;
+    paragraph = null;
+    const kind = node.dataset.kind;
+    if (kind === "targets") { targets(node); continue; }
+    const [, , width] = node.dataset.box.split(" ").map(Number);
+    const box = item(grid, "section", "", width > 650 ? "sr-wide" : "sr-panel");
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", node.dataset.box);
+    svg.setAttribute("width", "100%");
+    svg.setAttribute("font-family", source.getAttribute("font-family"));
+    svg.append(node);
+    if (kind === "map") mapControls(node, box, svg);
+    const viewport = item(box, "div", "", "sr-scroll");
+    viewport.tabIndex = 0;
+    viewport.append(svg);
+    if (kind === "gene") {
+      const hint = item(box, "p", node.dataset.values, "sr-hint");
+      viewport.setAttribute("aria-label", node.querySelector("desc").textContent + " " + hint.textContent);
+    }
+  }
+}
+
+if (typeof document !== "undefined") {
+  const source = document.querySelector(".sr-report > svg");
+  if (source) enhanceReport(source);
+}

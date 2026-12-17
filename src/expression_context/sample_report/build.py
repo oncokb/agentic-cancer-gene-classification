@@ -8,6 +8,7 @@ Coordinates are SVG units (1224 wide, drawn as 8.5 inches in the PDF).
 
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -358,7 +359,7 @@ def _placement(svg: Svg, context: _Context, y: float) -> float:
                     if number == 0 else "The same map with the declared cohort highlighted")
         describe += (", this sample marked with a diamond." if position else
                      "; the sample could not be placed.")
-        with svg.panel(x, top, HALF, height, title, describe):
+        with svg.panel(x, top, HALF, height, title, describe, kind="map" if not number else "declared"):
             svg.rect(x, top, HALF, height, "#fff", stroke=BORDER, radius=4)
             text, font = fit(title, HALF - 28, 14, "semibold")
             svg.text(x + 14, top + 23, text, font, style="semibold")
@@ -376,8 +377,9 @@ def _placement(svg: Svg, context: _Context, y: float) -> float:
 
 
 def _cohort_map(svg: Svg, reference: Reference, chart: _Map, spot, taken: List[Box]) -> None:
-    for index, _ in enumerate(reference.cohorts):
-        svg.dots(chart.points[chart.labels == index], PALETTE[index % len(PALETTE)], 1.5, 0.75)
+    for index, code in enumerate(reference.cohorts):
+        svg.dots(chart.points[chart.labels == index], PALETTE[index % len(PALETTE)], 1.5, 0.75,
+                 label=f"{code} · {words.cohort_name(code)} (n = {reference.cohort_size([code]):,})")
     if spot is not None:
         _mark_sample(svg, spot, chart.limits, taken)
     for index, code in enumerate(reference.cohorts):
@@ -575,7 +577,11 @@ def _gene_card(svg: Svg, context: _Context, candidate: Candidate, rows: List[_Ro
     state = (f"{words.tpm(gene.tpm)} TPM, {words.percentile_phrase(candidate)}" if measured
              else words.ABSENT[gene.status])
     links = words.lineage_links(candidate, context.result)
-    with svg.panel(x, y, HALF, height, candidate.symbol, ". ".join([kicker, state, *links]) + "."):
+    hint = " · ".join(
+        f"{r.style.label}: percentile {words.percentile(r.comparison)}, z {words.signed(r.comparison.z)}"
+        for r in rows if r.comparison)
+    with svg.panel(x, y, HALF, height, candidate.symbol, ". ".join([kicker, state, *links]) + ".",
+                   kind="gene", data=hint):
         svg.rect(x, y, HALF, height, "#fff", stroke=BORDER, radius=4)
         svg.text(x + 14, y + 20, kicker.upper(), 10, style="semibold", fill=KICKER)
         right = x + HALF - 14
@@ -935,8 +941,10 @@ def _table(svg: Svg, context: _Context, y: float) -> float:
                    for cell, (column, w) in zip(_cells(context, candidate), columns, strict=True)]
         rows.append((wrapped, 14 + leading * max(len(cell) for cell in wrapped)))
     height = 28 + sum(h for _, h in rows)
+    cells = [[" · ".join(text for text, _ in cell) for cell in _cells(context, c)] for c in shown]
     with svg.panel(MARGIN, top, CONTENT, height, "Top targets",
-                   "Displayed genes with their scores, ADCs and the reason for listing them"):
+                   "Displayed genes with their scores, ADCs and the reason for listing them",
+                   kind="targets", data=json.dumps([[name for name, _ in columns], *cells])):
         svg.rect(MARGIN, top, CONTENT, 28, "#eef2f6")
         x = MARGIN
         for label, w in columns:
