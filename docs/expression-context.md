@@ -567,7 +567,7 @@ curated phrases/abbreviations, case-insensitive. Unknown or ambiguous names
   `EXPRESSION_CONTEXT_SAMPLES_MIN_MAPPED_GENES` distinct HGNC symbols after
   normalization (so never zero); unsupported file types; broken gzip; files over the
   limits above.
-- Warnings: duplicate genes (summed, with a count); TPM sum outside
+- Warnings: duplicate genes (summed, with a count, subject to the transcript-ID rule in the RNA sample guide); TPM sum outside
   0.5e6–1.5e6 (FPKM or counts?); maximum below 30 (log scale?); invalid gene
   ids skipped; unmapped genes.
 - Normalization uses the active bundle's gene map (symbols, aliases, Entrez

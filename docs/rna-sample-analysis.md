@@ -207,7 +207,20 @@ Long expression tables may use tab-separated `SAMPLE_ID`, `HUGO_SYMBOL`, and
 `TPM` columns. For uploads containing multiple samples, enter the matching
 `SAMPLE_ID` on the form; only its rows are used. A single sample whose ID
 differs from the form produces a warning so its RNA/DNA pairing can be checked.
-The upload size limit remains 50 MB.
+The upload size limit remains 50 MB. Recognized sample headers are `SAMPLE_ID`,
+`sampleid`, `sample`, `sample_name`, `SAMPLE_DISPLAY_NAME`,
+`Tumor_Sample_Barcode`, `sample_barcode`, and `specimen_id` (case-insensitive).
+If several are present, a single `SAMPLE_ID` takes priority.
+
+At most 10% of distinct genes may repeat without a transcript ID column; those
+rows are summed with a warning. Above that threshold, a transcript ID column
+must identify rows uniquely (at most 1% blank or repeated). Recognized labels
+include `transcript_id`, `transcript`, `transcript_name`, `tx_id`, `target_id`,
+`isoform_id`, and `enst`; recognizable transcript accessions also qualify.
+Otherwise the upload is rejected because genes repeat across rows and the file
+may hold several samples or several rows per gene. Label the sample column
+`SAMPLE_ID`, include a `transcript_id` column for transcript-level data, or
+upload one row per gene.
 
 For a larger cohort, extract all needed samples in one streaming pass:
 

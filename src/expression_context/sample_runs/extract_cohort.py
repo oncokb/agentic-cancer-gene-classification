@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import zlib
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -33,12 +34,16 @@ def extract(expression, clinical, identifiers, output):
         raise ValueError("Sample IDs must contain only letters, numbers, dots, underscores or hyphens.")
     matches = {}
     with _open(clinical) as stream:
-        reader = csv.DictReader(stream, delimiter="\t")
+        reader = csv.DictReader(stream, delimiter="\t", quoting=csv.QUOTE_NONE)
         required = {"SAMPLE_ID", "SAMPLE_DISPLAY_NAME", "PATIENT_ID", "CANCER_TYPE", "ONCOTREE_CODE"}
         if not required.issubset(reader.fieldnames or []):
             raise ValueError("Clinical file is missing required columns.")
         for row in reader:
-            for identifier in requested & {row["SAMPLE_ID"].strip(), row["SAMPLE_DISPLAY_NAME"].strip()}:
+            found = requested & {(row.get("SAMPLE_ID") or "").strip(),
+                                 (row.get("SAMPLE_DISPLAY_NAME") or "").strip()}
+            if found and any(row.get(column) is None for column in required):
+                raise ValueError("A requested clinical row has too few fields.")
+            for identifier in found:
                 if identifier in matches:
                     raise ValueError("A requested ID is ambiguous in the clinical file.")
                 matches[identifier] = row
@@ -65,10 +70,12 @@ def extract(expression, clinical, identifiers, output):
                 writer.writerow(["SAMPLE_ID", "HUGO_SYMBOL", "TPM"])
                 writers[identifier] = (writer, destination, Path(name))
             with _open(expression) as stream:
-                reader = csv.DictReader(stream, delimiter="\t")
+                reader = csv.DictReader(stream, delimiter="\t", quoting=csv.QUOTE_NONE)
                 if not {"SAMPLE_ID", "HUGO_SYMBOL", "TPM"}.issubset(reader.fieldnames or []):
                     raise ValueError("Expression file is missing required columns.")
                 for row in reader:
+                    if None in row or any(value is None for value in row.values()):
+                        raise ValueError("Expression row has the wrong number of fields.")
                     for identifier in by_sample.get((row.get("SAMPLE_ID") or "").strip(), []):
                         writers[identifier][0].writerow([row["SAMPLE_ID"], row["HUGO_SYMBOL"], row["TPM"]])
                         counts[identifier] += 1
@@ -103,7 +110,7 @@ def main():
     args = parser.parse_args()
     try:
         extract(args.expression, args.clinical, args.sample_ids, args.output)
-    except (OSError, EOFError, ValueError, csv.Error) as exc:
+    except (OSError, EOFError, ValueError, csv.Error, zlib.error) as exc:
         print(f"Extraction failed: {exc}", file=sys.stderr)
         return 1
     return 0
