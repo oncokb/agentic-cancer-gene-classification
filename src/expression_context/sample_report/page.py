@@ -98,6 +98,12 @@ def report_page(run_id: str, svg: str, *, can_rerun: bool, complete: bool) -> st
         + ("Re-run the analysis for a complete report." if can_rerun else "") + "</p>")
     return _document(run_id, f"""{_toolbar(links + (_rerun(not complete) if can_rerun else ""))}
       <h1 class="sr-hidden">RNA sample report</h1>{note}
+      <details class="sr-tools" id="explorer"><summary>Gene explorer · My genes</summary>
+        <form id="lookup"><label>Symbol or alias <input id="symbol" required autocomplete="off"></label>
+        <label>Compare with <select id="cohort"><option value="">Declared and all cohorts</option></select></label>
+        <button class="sr-button">Explore</button></form>
+        <h3>My genes</h3><div id="saved"></div><div role="status" id="comparison"></div>
+      </details>
       <div class="sr-report" role="region" aria-label="Report" tabindex="0">{svg}</div>""",
                      state="done")
 

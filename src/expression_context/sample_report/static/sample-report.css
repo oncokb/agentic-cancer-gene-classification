@@ -93,3 +93,18 @@
   clip-path: inset(50%);
   white-space: nowrap;
 }
+
+.sr-tools {
+  background: white;
+  color: #202735;
+  margin: 0 0 14px;
+  padding: 16px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+}
+.sr-tools summary { cursor: pointer; font-weight: 600; }
+.sr-tools form { display: flex; gap: 12px; flex-wrap: wrap; align-items: end; margin-top: 14px; }
+.sr-tools input, .sr-tools select { display: block; padding: 8px; max-width: 100%; }
+.sr-tools button { margin: 3px; cursor: pointer; }
+.sr-tools svg { display: block; width: min(100%, 540px); }
+.sr-tools label { min-width: 0; }

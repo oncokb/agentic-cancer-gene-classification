@@ -478,3 +478,25 @@ def test_refusals_across_dna_sample_and_report_routes_are_no_store(harness, monk
         monkeypatch.setattr(harness.app.state, "expression_context_samples", None)
         for url in (*reads, page_url(run_id)):
             check(503, "GET", url)
+
+
+def test_explore_and_save(harness):
+    with TestClient(harness.app) as client:
+        run = upload(client)
+        wait_for(client, run, "done")
+        url = f"{URL}/{run}/genes"
+
+        def post(**data):
+            return client.post(url, json=data, headers=SAME_ORIGIN)
+
+        found = post(gene="dll3", cohort="BLCA", action="add")
+        assert found.status_code == 200, found.text
+        assert found.headers["cache-control"] == "no-store"
+        assert len(found.json()["gene"]["rows"]) == 3
+        assert found.json()["gene"]["rows"][0]["box"]
+        assert post().json()["preferences"]["genes"] == ["DLL3"]
+        assert post(gene="DLL3", action="remove").status_code == 409
+        assert post(gene="DLL3", action="remove", revision=1).json()["preferences"]["genes"] == []
+        assert post(gene="unknown").status_code == 404
+        harness.user = OTHER
+        assert post().status_code == 404
