@@ -30,6 +30,10 @@ dependencies = [
     # Only src/expression_context/sample_report/ uses it (SVG to PDF/PNG). Its
     # output is checked by eye: re-render the report before raising the cap.
     "typst>=0.15,<0.16",
+    # Transitive (anthropic, fastapi telemetry). 1.46.0 made get_logger's
+    # version/schema_url keyword-only, so FastAPI's ASGI telemetry raised
+    # TypeError on every request; 1.46.1 restored the signature.
+    "opentelemetry-api!=1.46.0",
 ]
 
 [project.optional-dependencies]
@@ -37,6 +41,8 @@ dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",
     "pytest-httpx>=0.30.0",
+    # Validates the published docs/schemas/*.schema.json in tests.
+    "jsonschema>=4.0",
     "ruff>=0.4.0",
 ]
 
