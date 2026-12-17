@@ -107,12 +107,14 @@ class _Context:
 
 
 def render_svg(result: AnalysisResult, sample: SampleInfo,
-               reference: Optional[Reference] = None) -> Report:
+               reference: Optional[Reference] = None, *, extras: Sequence[dict] = ()) -> Report:
     context = _Context(result, sample, reference)
     svg = Svg(WIDTH)
     y = 0.0
     for section in SECTIONS:
         y = section(svg, context, y)
+    if extras:
+        y = _appendix(svg, y, extras)
     document = svg.document(
         y, "RNA sample report",
         "Research use only. Placement among TCGA cohorts, lineage markers and ranked ADC targets "
@@ -1022,3 +1024,32 @@ def _methods(svg: Svg, context: _Context, y: float) -> float:
 # section belongs between ``_table`` and ``_methods``: add its data to ``SampleInfo``
 # (or a new argument of ``render_svg``) and return ``y`` unchanged without any.
 SECTIONS = (_header, _tiles, _summary, _placement, _genes, _lineage, _table, _methods)
+
+
+
+def _appendix(svg: Svg, y: float, extras: Sequence[dict]) -> float:
+    y = _heading(svg, y, "Appendix", "Curator-added genes",
+                 "Saved separately by the curator. These selections do not affect target ranking. "
+                 "Diamonds mark this sample on a logarithmic TPM scale.")
+    for gene in extras:
+        title = f"{gene['symbol']} · {gene['tpm']} TPM · {gene['adc'].replace('_', ' ')}"
+        if not gene["rows"]:
+            title += " · Uploaded TPM only (outside reference)"
+        text, size = fit(title, CONTENT - 30, 15, "semibold")
+        svg.text(MARGIN + 10, y + 20, text, size, style="semibold")
+        y += 38
+        for row in gene["rows"]:
+            label = f"{row['label']} (n = {row['n']:,})"
+            text, size = fit(label, 245, 12)
+            svg.text(MARGIN + 10, y + 12, text, size)
+            scale, limit = _scale([*row["box"], *row["dots"], gene["x"]], MARGIN + 280, 540)
+            _axis(svg, scale, limit, y - 6, y + 20)
+            _strip(svg, _Row(_Style("", POOLED, POOLED_BOX), [], None, row["n"],
+                             row["box"], row["dots"]), scale, y + 7, 8)
+            svg.diamond(scale(gene["x"]), y + 7, 6, SAMPLE)
+            svg.text(WIDTH - MARGIN - 10, y + 12,
+                     f"Percentile {row['percentile']} · z {row['z']}", 12, anchor="end")
+            y += 44
+        svg.line(MARGIN, y, WIDTH - MARGIN, y, BORDER)
+        y += 12
+    return y + 20

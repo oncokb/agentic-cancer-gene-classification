@@ -500,3 +500,24 @@ def test_explore_and_save(harness):
         assert post(gene="unknown").status_code == 404
         harness.user = OTHER
         assert post().status_code == 404
+
+
+def test_optional_pdf_genes(harness, monkeypatch):
+    captured = []
+
+    async def capture(svg, kind, height):
+        captured.append(svg.decode())
+        return b"%PDF-"
+
+    monkeypatch.setattr(report_router, "convert", capture)
+    with TestClient(harness.app) as client:
+        run = upload(client)
+        wait_for(client, run, "done")
+        root = f"{URL}/{run}"
+        gene = client.post(root + "/genes", headers=SAME_ORIGIN,
+                           json={"gene": "ITGB1", "action": "add"}).json()["gene"]
+        assert client.get(root + "/report.pdf?include_genes=true").status_code == 200
+        assert client.get(root + "/report.pdf").status_code == 200
+        assert "Curator-added genes" in captured[0] and "Curator-added genes" not in captured[1]
+        assert f"ITGB1 · {gene['tpm']} TPM" in captured[0]
+        assert f"Percentile {gene['rows'][0]['percentile']} · z {gene['rows'][0]['z']}" in captured[0]

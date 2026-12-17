@@ -146,8 +146,22 @@ def _refuse(status_code: int, reason: Reason, **headers: str) -> HTTPException:
     return _refused(status_code, {"code": reason.code, "message": reason.message}, headers)
 
 
-async def _document(record: SampleRunRecord, kind: str, runner: SampleAnalysisRunner) -> bytes:
-    drawn = await _draw(record, runner)
+def _with_genes(record, storage, context):
+    prefs = storage.preferences(record.run_id)
+    inputs = explore.expression(record, storage, context)
+    extras = [explore.describe(context, *inputs, symbol) for symbol in prefs.genes]
+    return render_svg(context.result, context.sample, context.reference, extras=extras)
+
+
+async def _document(record, kind, runner, service, include_genes) -> bytes:
+    if include_genes:
+        context = await _context(record, runner)
+        try:
+            drawn = await asyncio.to_thread(_with_genes, record, service.storage, context)
+        except (AnalysisFailed, FileNotFoundError):
+            raise _refused(409, "Sample input unavailable.") from None
+    else:
+        drawn = await _draw(record, runner)
     if isinstance(drawn, Reason):
         raise _refuse(409, drawn)
     return drawn.svg if kind == "svg" else await convert(drawn.svg, kind, drawn.height)
@@ -161,6 +175,7 @@ async def _document(record: SampleRunRecord, kind: str, runner: SampleAnalysisRu
 async def download_report(
     run_id: str,
     kind: Literal["svg", "pdf", "png"],
+    include_genes: bool = False,
     user: AuthenticatedUser = Depends(require_sample_curator),
     service: SampleRunService = Depends(get_samples_service),
     runner: SampleAnalysisRunner = Depends(get_runner),
@@ -171,7 +186,8 @@ async def download_report(
     await _authorized(run_id, user, service)
     try:
         async with limiter.slot():
-            content = await _document(await _authorized(run_id, user, service), kind, runner)
+            content = await _document(await _authorized(run_id, user, service), kind, runner,
+                                      service, include_genes and kind == "pdf")
     except ReportBusy as exc:
         raise _refuse(503, BUSY, **{"Retry-After": "30"}) from exc
     except ConversionFailed as exc:

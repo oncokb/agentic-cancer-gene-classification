@@ -151,3 +151,4 @@
 .sr-facts dd { margin: 0; font-weight: 600; }
 .sr-map label { display: flex; gap: 4px; align-items: center; }
 .sr-map input { width: auto; }
+.sr-tools [hidden] { display: none; }

@@ -102,7 +102,8 @@ def report_page(run_id: str, svg: str, *, can_rerun: bool, complete: bool) -> st
         <form id="lookup"><label>Symbol or alias <input id="symbol" required autocomplete="off"></label>
         <label>Compare with <select id="cohort"><option value="">Declared and all cohorts</option></select></label>
         <button class="sr-button">Explore</button></form>
-        <h3>My genes</h3><div id="saved"></div><div role="status" id="comparison"></div>
+        <h3>My genes</h3><div id="saved"></div>
+        <a class="sr-button" id="appendix" href="{base}.pdf?include_genes=true" download hidden>Download PDF with My genes</a><div role="status" id="comparison"></div>
       </details>
       <div class="sr-report" role="region" aria-label="Report" tabindex="0">{svg}</div>""",
                      state="done")

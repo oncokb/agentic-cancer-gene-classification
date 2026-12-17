@@ -131,6 +131,7 @@ if (typeof document !== "undefined" && document.getElementById("explorer")) {
       if (cohort.options.length === 1) for (const code of data.cohorts) cohort.add(new Option(code, code));
       revision = data.preferences.revision;
       const saved = byId("saved"), genes = data.preferences.genes;
+      byId("appendix").hidden = !genes.length;
       saved.textContent = genes.length ? "" : "No genes saved yet.";
       for (const name of genes) button(saved, name, () => { symbol.value = name; lookup(name); });
       output.replaceChildren();
