@@ -1,3 +1,27 @@
+# Build the pinned offline CIViC + DOID SQLite index once on the build
+# platform so multi-arch (amd64/arm64) release builds embed the identical
+# file and timestamp. The builder uses only the Python standard library.
+FROM --platform=$BUILDPLATFORM python:3.12-slim AS civic-snapshot
+
+WORKDIR /build
+
+COPY scripts/build_civic_snapshot.py ./scripts/build_civic_snapshot.py
+COPY data/civic/manifest.pinned.json ./data/civic/manifest.pinned.json
+
+RUN set -e; \
+    for attempt in 1 2 3; do \
+        rm -rf /build/raw /build/out && mkdir -p /build/raw /build/out && \
+        python scripts/build_civic_snapshot.py \
+            --pinned-manifest data/civic/manifest.pinned.json \
+            --source-dir /build/raw \
+            --output-db /build/out/civic_01-Dec-2026.sqlite \
+            --output-manifest /build/out/civic_01-Dec-2026.sqlite.manifest.json \
+            --download && break; \
+        if [ "$attempt" = 3 ]; then echo "CIViC snapshot build failed" >&2; exit 1; fi; \
+        sleep 5; \
+    done && \
+    chmod 644 /build/out/civic_01-Dec-2026.sqlite /build/out/civic_01-Dec-2026.sqlite.manifest.json
+
 FROM python:3.12-slim
 
 WORKDIR /app
@@ -46,7 +70,18 @@ RUN pip install --no-cache-dir --no-deps --no-build-isolation .
 
 # Non-root user for K8s security context
 RUN useradd -m appuser && chown -R appuser /app
+
+# Pinned, verified offline CIViC + DOID SQLite index and build manifest.
+# Copied after chown so both stay root-owned and mode 0644 (readable by any
+# user, not writable by appuser). Raw TSVs and DOID JSON are not shipped.
+COPY --from=civic-snapshot /build/out/civic_01-Dec-2026.sqlite /app/data/civic/civic_01-Dec-2026.sqlite
+COPY --from=civic-snapshot /build/out/civic_01-Dec-2026.sqlite.manifest.json /app/data/civic/civic_01-Dec-2026.sqlite.manifest.json
+
 USER appuser
+
+# Verify as appuser that the default configured CIViC index opens read-only
+# with the expected pinned release/DOID versions and manifest SHA-256.
+RUN python -B -c "import hashlib, json; from pathlib import Path; from src.config import Settings; from src.pipeline.civic_index import CivicSnapshotIndex; db = Path(Settings(_env_file=None).civic_index_path); manifest = json.loads(Path(f'{db}.manifest.json').read_text(encoding='utf-8')); h = hashlib.sha256(); f = db.open('rb'); [h.update(c) for c in iter(lambda: f.read(1048576), b'')]; f.close(); assert h.hexdigest() == manifest['output_index']['sha256'], 'CIViC index SHA-256 mismatch'; idx = CivicSnapshotIndex(db); meta = idx.get_metadata(); idx.close(); assert meta['civic_release'] == '01-Dec-2026', meta; assert meta['doid_version'] == 'v2026-11-30', meta; print(f'Verified CIViC index {db}: release={meta[\"civic_release\"]}, doid={meta[\"doid_version\"]}, sha256={h.hexdigest()[:12]}...')"
 
 EXPOSE 8000
 
