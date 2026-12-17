@@ -139,6 +139,10 @@ def register_expression_context(
         from src.expression_context.sample_report.router import router as report_router
         from src.expression_context.sample_runs.router import router as samples_router
 
+        from src.expression_context.sample_impact.router import router as impact_router
+
+        app.state.impact_oncokb_enabled = settings.impact_oncokb_enabled
+        app.include_router(impact_router)
         app.include_router(samples_router)
         app.include_router(analysis_router)
         app.include_router(report_router)
