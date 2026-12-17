@@ -597,6 +597,13 @@
   justify-content: flex-end;
 }
 
+.ec-samples-reason {
+  margin-top: 4px;
+  max-width: 240px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
 .ec-impact summary { cursor: pointer; }
 .ec-impact[open] { min-width: min(440px, 70vw); }
 .ec-impact form {

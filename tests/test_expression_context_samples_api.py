@@ -387,6 +387,7 @@ def test_samples_routes_absent_unless_enabled(tmp_path):
         URL, f"{URL}/cancer-types", f"{URL}/{{run_id}}",
         f"{URL}/{{run_id}}/analysis", f"{URL}/{{run_id}}/impact",
         f"{URL}/{{run_id}}/normalized.tsv.gz",
+        f"{URL}/{{run_id}}/report.{{kind}}",
     ]
 
 

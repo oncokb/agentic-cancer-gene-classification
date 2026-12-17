@@ -135,6 +135,8 @@ def register_expression_context(
     app.include_router(page_router)
     if settings.samples_enabled:
         from src.expression_context.sample_analysis.router import router as analysis_router
+        from src.expression_context.sample_report.router import page_router as report_page_router
+        from src.expression_context.sample_report.router import router as report_router
         from src.expression_context.sample_runs.router import router as samples_router
 
         from src.expression_context.sample_impact.router import router as impact_router
@@ -143,6 +145,8 @@ def register_expression_context(
         app.include_router(impact_router)
         app.include_router(samples_router)
         app.include_router(analysis_router)
+        app.include_router(report_router)
+        app.include_router(report_page_router)
     app.add_middleware(NavLinkMiddleware, nav_tab_enabled=settings.nav_tab_enabled)
 
     inner_lifespan = app.router.lifespan_context

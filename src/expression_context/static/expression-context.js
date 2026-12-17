@@ -1424,6 +1424,10 @@
     return RUN_ID.test(String(runId || "")) ? `${SAMPLES_API}/${runId}/normalized.tsv.gz` : null;
   }
 
+  function sampleReportURL(runId) {
+    return RUN_ID.test(String(runId || "")) ? `/expression-context/samples/${runId}/report` : null;
+  }
+
   function sampleUploadError(status, body) {
     const detail = body && body.detail;
     if (status === 401) return "Your session has expired. Reload the page to sign in again.";
@@ -1668,11 +1672,43 @@
           remove.setAttribute("type", "button");
           remove.addEventListener("click", () => deleteRun(run));
           actions.appendChild(remove);
+          showReportState(run, statusCell, actions);
           actions.appendChild(impactPanel(run));
         }
         row.appendChild(actions);
         tbody.appendChild(row);
       }
+    }
+
+    // A link to the report (sample_report/), or why there is none yet.
+    async function showReportState(run, statusCell, actions) {
+      if (run.status === "done") {
+        const link = node("a", "View report", "ec-button primary-action");
+        link.setAttribute("href", sampleReportURL(run.run_id));
+        actions.appendChild(link);
+        return;
+      }
+      const reason = node("div", run.status === "analyzing" ? "The analysis is running." : "", "ec-samples-reason");
+      statusCell.appendChild(reason);
+      if (run.status === "failed") {
+        const again = node("button", "Re-run", "ec-button");
+        again.setAttribute("type", "button");
+        again.addEventListener("click", () => rerunAnalysis(run));
+        actions.appendChild(again);
+      }
+      if (run.status === "analyzing") return;
+      const { status, body } = await request(`${SAMPLES_API}/${run.run_id}/analysis`);
+      if (status === 200 && body && body.reason) reason.textContent = body.reason.message;
+    }
+
+    async function rerunAnalysis(run) {
+      setError("");
+      const { status, body } = await request(`${SAMPLES_API}/${run.run_id}/analysis`, { method: "POST" });
+      if (status !== 202) {
+        const detail = body && body.detail;
+        setError((detail && detail.message) || "Couldn't start the analysis. Try again later.");
+      }
+      await loadRuns();
     }
 
     async function loadRuns() {
@@ -1777,7 +1813,7 @@
       if (params.get("tab") === "samples" && onSelect) onSelect();
     }
 
-    return { init, upload, loadRuns, deleteRun, state };
+    return { init, upload, loadRuns, deleteRun, rerunAnalysis, state };
   }
 
   if (typeof module !== "undefined" && module.exports) {
@@ -1785,6 +1821,7 @@
       createExpressionContextPage,
       createSamplesPanel,
       sampleDownloadURL,
+      sampleReportURL,
       sampleUploadError,
       formatNumber,
       formatQ,

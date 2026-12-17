@@ -6,7 +6,7 @@ const assert = require("assert");
 const fs = require("fs");
 const path = require("path");
 const {
-  createExpressionContextPage, createSamplesPanel, sampleDownloadURL, sampleUploadError,
+  createExpressionContextPage, createSamplesPanel, sampleDownloadURL, sampleReportURL, sampleUploadError,
 } = require("../../src/expression_context/static/expression-context.js");
 
 const HTML = fs.readFileSync(
@@ -286,6 +286,38 @@ async function testDeleteRetryMessage() {
   assert.strictEqual(nodes["ec-samples-tbody"].children.length, 0);
 }
 
+async function testReportLinkReasonsAndRerun() {
+  const ids = ["a", "b", "c", "d"].map((c) => c.repeat(32));
+  const statuses = ["done", "uploaded", "analyzing", "failed"];
+  const analysis = (id) => `/v1/expression-context/samples/${id}/analysis`;
+  const reason = (code, message) => response({ reason: { code, message } });
+  let rerunStatus = 202;
+  const { nodes, panel, calls } = env({
+    [`GET ${LIST}`]: response({ runs: ids.map((run_id, i) => ({ ...RUN, run_id, status: statuses[i] })) }),
+    [`GET ${TYPES}`]: response([]),
+    [`GET ${analysis(ids[1])}`]: reason("reference_unavailable", "No reference bundle is configured."),
+    [`GET ${analysis(ids[3])}`]: reason("interrupted", "The analysis was interrupted."),
+    [`POST ${analysis(ids[3])}`]: () => response({ detail: { message: "No reference." } }, rerunStatus),
+  });
+  await panel.init();
+  const [done, waiting, running, failed] = nodes["ec-samples-tbody"].children;
+  const links = (row) => row.findAll((n) => n.textContent === "View report");
+  assert.strictEqual(links(done)[0].getAttribute("href"), `/expression-context/samples/${ids[0]}/report`);
+  for (const row of [waiting, running, failed]) assert.strictEqual(links(row).length, 0);
+  assert.ok(waiting.text.includes("No reference bundle is configured."));
+  assert.ok(running.text.includes("The analysis is running."));
+  assert.ok(failed.text.includes("The analysis was interrupted."));
+  const again = (row) => row.findAll((n) => n.textContent === "Re-run");
+  for (const row of [done, waiting, running]) assert.strictEqual(again(row).length, 0);
+  await again(failed)[0].fire("click");
+  assert.strictEqual(calls.filter((c) => c.method === "POST").length, 1);
+  assert.strictEqual(nodes["ec-samples-error"].hidden, true);
+  rerunStatus = 503;
+  await panel.rerunAnalysis({ run_id: ids[3] });
+  assert.strictEqual(nodes["ec-samples-error"].textContent, "No reference.");
+  assert.strictEqual(sampleReportURL("../x"), null);
+}
+
 async function testColumnOverridesSent() {
   const { nodes, calls } = env({
     "POST /v1/expression-context/samples": response({
@@ -356,13 +388,48 @@ async function testPrivateImpactForm() {
   assert.ok(calls.every(c => !c.url.includes("DNA-X")));
 }
 
+async function testReportAndImpactOnOneRun() {
+  const base = `/v1/expression-context/samples/${RUN_ID}`;
+  const record = { impact_sample_id: "SYN-DNA-1", oncotree_code: "BRCA", confirmed_by: "c", confirmed_at: "t" };
+  const { nodes, panel } = env({
+    [`GET ${LIST}`]: response({ runs: [{ ...RUN, status: "done" }] }),
+    [`GET ${TYPES}`]: response([]),
+    [`GET ${base}/impact`]: response({ detail: "x" }, 404),
+    [`PUT ${base}/impact`]: response(record),
+    [`DELETE ${base}/impact`]: response(null, 204),
+  }, { confirm: () => true });
+  await panel.init();
+  const [row] = nodes["ec-samples-tbody"].children;
+  const named = (text) => row.findAll((n) => n.textContent === text);
+  const form = row.findAll((n) => n.tagName === "form")[0];
+  form.reset = () => {};
+  const check = () => {
+    for (const text of ["Download", "Delete", "View report", "IMPACT DNA", "Attach or replace DNA", "Remove DNA"]) {
+      assert.strictEqual(named(text).length, 1, text);
+    }
+    assert.strictEqual(named("View report")[0].getAttribute("href"), `/expression-context/samples/${RUN_ID}/report`);
+  };
+  check();
+  const details = row.findAll((n) => n.tagName === "details")[0];
+  details.open = true;
+  await details.fire("toggle");
+  check();
+  await form.fire("submit", { preventDefault() {} });
+  assert.ok(form.text.includes("SYN-DNA-1"));
+  check();
+  await named("Remove DNA")[0].fire("click");
+  assert.ok(form.text.includes("No DNA record attached"));
+  check();
+}
+
 (async () => {
   const tests = [
     testHiddenWhenFeatureOffOrNotCurator, testInitShowsTabListsRunsAndCancerTypes, testEmptyList,
     testClientSideChecks, testUploadSuccessRendersReportAndRefreshes, testUploadRejectedShowsErrors,
     testUploadErrorsByStatus, testDeleteRefreshesAndRespectsConfirm, testApiValuesAreTextOnly,
     testPageSetModeSamplesHidesOtherModes, testHtmlHasEveryId, testDeleteRetryMessage,
-    testColumnOverridesSent, testPrivateImpactForm,
+    testColumnOverridesSent, testReportLinkReasonsAndRerun, testPrivateImpactForm,
+    testReportAndImpactOnOneRun,
   ];
   for (const test of tests) {
     await test();
