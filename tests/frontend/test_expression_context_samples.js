@@ -48,7 +48,7 @@ const SAMPLE_IDS = [
   "ec-tab-samples", "ec-samples", "ec-samples-form", "ec-samples-file", "ec-samples-sample-id",
   "ec-samples-cancer", "ec-samples-cancer-list", "ec-samples-assay", "ec-samples-notes",
   "ec-samples-gene-column", "ec-samples-value-column", "ec-samples-submit", "ec-samples-status", "ec-samples-error", "ec-samples-report",
-  "ec-samples-empty", "ec-samples-tbody",
+  "ec-samples-empty", "ec-samples-tbody", "ec-run-search", "ec-page-number", "ec-prev", "ec-next", "ec-all-runs",
 ];
 
 class FakeFormData {
@@ -422,6 +422,29 @@ async function testReportAndImpactOnOneRun() {
   check();
 }
 
+async function testPrivateHistorySearch() {
+  const { panel, nodes, calls } = env({
+    [`GET ${LIST}`]: response({runs:Array.from({length:50}, () => ({...RUN, sample_id:"SYN"}))}),
+    [`GET ${LIST}&offset=50`]: response({runs:[RUN]}),
+    [`GET ${TYPES}`]: response([]),
+  });
+  await panel.init();
+  const body = nodes["ec-samples-tbody"];
+  assert.strictEqual(body.children.length, 20);
+  nodes["ec-next"].fire("click");
+  nodes["ec-next"].fire("click");
+  assert.strictEqual(body.children.length, 11);
+  const search = nodes["ec-run-search"];
+  search.value = RUN.sample_id.toLowerCase();
+  search.fire("input");
+  assert.strictEqual(body.children.length, 1);
+  assert.ok(body.text.includes(RUN.sample_id));
+  search.value = "breast";
+  search.fire("input");
+  assert.strictEqual(body.children.length, 20);
+  assert.ok(calls.every(call => !call.url.toLowerCase().includes(RUN.sample_id.toLowerCase())));
+}
+
 (async () => {
   const tests = [
     testHiddenWhenFeatureOffOrNotCurator, testInitShowsTabListsRunsAndCancerTypes, testEmptyList,
@@ -429,7 +452,7 @@ async function testReportAndImpactOnOneRun() {
     testUploadErrorsByStatus, testDeleteRefreshesAndRespectsConfirm, testApiValuesAreTextOnly,
     testPageSetModeSamplesHidesOtherModes, testHtmlHasEveryId, testDeleteRetryMessage,
     testColumnOverridesSent, testReportLinkReasonsAndRerun, testPrivateImpactForm,
-    testReportAndImpactOnOneRun,
+    testReportAndImpactOnOneRun, testPrivateHistorySearch,
   ];
   for (const test of tests) {
     await test();

@@ -21,6 +21,7 @@ class Lookup(BaseModel):
 
 
 def expression(record, storage, context: _Context):
+    assert context.reference is not None
     values = _read_values(storage.resolve(record.normalized_path), record.normalized_sha256)
     result = context.result
     config = AnalysisConfig.model_validate(result.config)
@@ -43,5 +44,5 @@ def describe(context, values, compute, config, symbol, cohort=""):
         rows.append(dict(label=label, n=row.n, box=row.box, dots=row.dots,
                          percentile=words.percentile(comparison), z=words.signed(comparison.z)))
     return dict(symbol=symbol, tpm=words.tpm(gene.tpm if gene.x is not None else values[symbol]),
-                x=gene.x, rows=rows, adc=target.tier.value if target else "No ADC listed",
+                x=gene.x, rows=rows, adc=words.TIERS[target.tier] if target else "No ADC listed",
                 added=not (target and target.section))

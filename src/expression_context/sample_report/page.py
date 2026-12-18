@@ -105,6 +105,11 @@ def report_page(run_id: str, svg: str, *, can_rerun: bool, complete: bool) -> st
         <h3>My genes</h3><div id="saved"></div>
         <a class="sr-button" id="appendix" href="{base}.pdf?include_genes=true" download hidden>Download PDF with My genes</a><div role="status" id="comparison"></div>
       </details>
+      <details class="sr-tools" id="ranking"><summary>Ranking preview · Default report below</summary>
+        <p>Weights must add up to 1. Preview saves a custom ranking for this run. The standard report stays unchanged.</p>
+        <form id="weights"></form><p role="status" id="rank-status"></p>
+        <div id="rank-results" class="sr-scroll" tabindex="0"></div>
+      </details>
       <div class="sr-report" role="region" aria-label="Report" tabindex="0">{svg}</div>""",
                      state="done")
 

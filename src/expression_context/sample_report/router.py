@@ -19,7 +19,7 @@ from pydantic import ValidationError
 
 from src.auth import AuthenticatedUser
 from src.expression_context.sample_analysis.engine import AnalysisFailed
-from src.expression_context.sample_report import explore
+from src.expression_context.sample_report import explore, preview
 from src.expression_context.sample_report.build import _Context
 from src.expression_context.sample_runs.storage import RevisionConflict
 from src.expression_context.sample_analysis.models import AnalysisResult
@@ -146,19 +146,26 @@ def _refuse(status_code: int, reason: Reason, **headers: str) -> HTTPException:
     return _refused(status_code, {"code": reason.code, "message": reason.message}, headers)
 
 
-def _with_genes(record, storage, context):
+def _personalized(record, storage, context, include_genes, custom):
     prefs = storage.preferences(record.run_id)
-    inputs = explore.expression(record, storage, context)
-    extras = [explore.describe(context, *inputs, symbol) for symbol in prefs.genes]
-    return render_svg(context.result, context.sample, context.reference, extras=extras)
-
-
-async def _document(record, kind, runner, service, include_genes) -> bytes:
+    if custom:
+        if not prefs.ranking:
+            raise _refused(409, "No custom ranking saved.")
+        context.result = preview.rerank(record, storage, context, prefs.ranking)
+    extras = []
     if include_genes:
+        inputs = explore.expression(record, storage, context)
+        extras = [explore.describe(context, *inputs, symbol) for symbol in prefs.genes]
+    return render_svg(context.result, context.sample, context.reference, extras=extras, custom=custom)
+
+
+async def _document(record, kind, runner, service, include_genes, custom) -> bytes:
+    if include_genes or custom:
         context = await _context(record, runner)
         try:
-            drawn = await asyncio.to_thread(_with_genes, record, service.storage, context)
-        except (AnalysisFailed, FileNotFoundError):
+            drawn = await asyncio.to_thread(_personalized, record, service.storage, context,
+                                            include_genes, custom)
+        except (AnalysisFailed, FileNotFoundError, ValueError):
             raise _refused(409, "Sample input unavailable.") from None
     else:
         drawn = await _draw(record, runner)
@@ -176,6 +183,7 @@ async def download_report(
     run_id: str,
     kind: Literal["svg", "pdf", "png"],
     include_genes: bool = False,
+    custom: bool = False,
     user: AuthenticatedUser = Depends(require_sample_curator),
     service: SampleRunService = Depends(get_samples_service),
     runner: SampleAnalysisRunner = Depends(get_runner),
@@ -187,7 +195,7 @@ async def download_report(
     try:
         async with limiter.slot():
             content = await _document(await _authorized(run_id, user, service), kind, runner,
-                                      service, include_genes and kind == "pdf")
+                                      service, include_genes and kind == "pdf", custom)
     except ReportBusy as exc:
         raise _refuse(503, BUSY, **{"Retry-After": "30"}) from exc
     except ConversionFailed as exc:
@@ -237,6 +245,7 @@ async def genes(
         async with limiter.slot():
             context = await _context(record, runner)
             prefs = await asyncio.to_thread(service.storage.preferences, run_id)
+            assert context.reference is not None
             cohorts = context.reference.cohorts
             detail = None
             if lookup.gene.strip():
@@ -271,4 +280,42 @@ async def genes(
     except ReportBusy:
         raise _refuse(503, BUSY) from None
     await _authorized(run_id, user, service)
-    return dict(cohorts=cohorts, preferences=prefs, gene=detail)
+    return dict(cohorts=cohorts, preferences=prefs, gene=detail,
+                controls=preview.controls(context.result))
+
+
+@router.post("/{run_id}/ranking")
+async def ranking(
+    run_id: str, change: preview.Change, request: Request, response: Response,
+    user: AuthenticatedUser = Depends(require_sample_curator),
+    service: SampleRunService = Depends(get_samples_service),
+    runner: SampleAnalysisRunner = Depends(get_runner),
+    limiter: Limiter = Depends(get_limiter),
+):
+    require_same_origin(request, user)
+    record = await _authorized(run_id, user, service)
+    response.headers["Cache-Control"] = NO_STORE
+    try:
+        async with limiter.slot():
+            context = await _context(record, runner)
+            prefs = await asyncio.to_thread(service.storage.preferences, run_id)
+            if prefs.revision != change.revision:
+                raise RevisionConflict
+            rows = []
+            if change.ranking is not None:
+                custom = await asyncio.to_thread(preview.rerank, record, service.storage, context,
+                                                 change.ranking)
+                rows = preview.comparison(context.result, custom)
+            if prefs.ranking != change.ranking:
+                prefs.ranking = change.ranking
+                prefs = await asyncio.to_thread(service.storage.save_preferences, run_id, prefs)
+    except RevisionConflict:
+        raise _refused(409, "Preferences changed. Reload this page.") from None
+    except (ValueError, AnalysisFailed):
+        raise _refused(422, "Check weights and thresholds, or re-run if the reference changed.") from None
+    except FileNotFoundError:
+        raise _refused(404, "Sample run not found.") from None
+    except ReportBusy:
+        raise _refuse(503, BUSY) from None
+    await _authorized(run_id, user, service)
+    return dict(preferences=prefs, comparison=rows)

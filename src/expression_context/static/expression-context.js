@@ -1729,7 +1729,7 @@
 
     async function loadRuns() {
       const ticket = ++generation;
-      const scope = el["ec-all-runs"]?.checked ? "&all=true" : "";
+      const scope = el["ec-all-runs"]?.value === "all" ? "&all=true" : "";
       const runs = [];
       while (true) {
         const offset = runs.length ? "&offset=" + runs.length : "";

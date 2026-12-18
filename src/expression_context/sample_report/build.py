@@ -96,6 +96,7 @@ class _Row:
 class _Context:
     def __init__(self, result: AnalysisResult, sample: SampleInfo,
                  reference: Optional[Reference]) -> None:
+        self.custom = False
         self.result = result
         self.sample = sample
         matches = reference is not None and reference.bundle_id == result.versions.bundle_id
@@ -107,8 +108,10 @@ class _Context:
 
 
 def render_svg(result: AnalysisResult, sample: SampleInfo,
-               reference: Optional[Reference] = None, *, extras: Sequence[dict] = ()) -> Report:
+               reference: Optional[Reference] = None, *, extras: Sequence[dict] = (),
+               custom: bool = False) -> Report:
     context = _Context(result, sample, reference)
+    context.custom = custom
     svg = Svg(WIDTH)
     y = 0.0
     for section in SECTIONS:
@@ -172,7 +175,7 @@ def _header(svg: Svg, context: _Context, y: float) -> float:
              style="semibold", fill="#fff", anchor="middle")
     svg.text(MARGIN, 88, "RNA SEQUENCING · COMPARISON WITH TCGA TUMORS", 11, style="semibold",
              fill=KICKER)
-    svg.text(MARGIN, 124, "RNA sample report", 34, style="semibold")
+    svg.text(MARGIN, 124, "RNA sample report" + (" · Custom ranking" if context.custom else ""), 34, style="semibold")
     svg.text(MARGIN, 148, "Cohort placement, lineage markers and ranked ADC targets", 14, fill=SOFT)
     right = WIDTH - MARGIN
     svg.text(right, 88, "Sample ID", 11, fill=FAINT, anchor="end")
@@ -1032,7 +1035,7 @@ def _appendix(svg: Svg, y: float, extras: Sequence[dict]) -> float:
                  "Saved separately by the curator. These selections do not affect target ranking. "
                  "Diamonds mark this sample on a logarithmic TPM scale.")
     for gene in extras:
-        title = f"{gene['symbol']} · {gene['tpm']} TPM · {gene['adc'].replace('_', ' ')}"
+        title = f"{gene['symbol']} · {gene['tpm']} TPM · {gene['adc']}"
         if not gene["rows"]:
             title += " · Uploaded TPM only (outside reference)"
         text, size = fit(title, CONTENT - 30, 15, "semibold")

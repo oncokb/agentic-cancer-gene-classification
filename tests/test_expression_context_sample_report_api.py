@@ -480,7 +480,12 @@ def test_refusals_across_dna_sample_and_report_routes_are_no_store(harness, monk
             check(503, "GET", url)
 
 
-def test_explore_and_save(harness):
+def test_explore_and_save(harness, monkeypatch):
+    from src.expression_context.sample_runs.gene_map import GeneMapper
+
+    async def mapper():
+        return GeneMapper.build("synthetic", [("ITGB1", None)], [("CD29", "ITGB1")], ensembl={})
+
     with TestClient(harness.app) as client:
         run = upload(client)
         wait_for(client, run, "done")
@@ -489,6 +494,10 @@ def test_explore_and_save(harness):
         def post(**data):
             return client.post(url, json=data, headers=SAME_ORIGIN)
 
+        monkeypatch.setattr(harness.app.state.expression_context_samples, "gene_mapper", mapper)
+        alias = post(gene="cd29").json()["gene"]
+        assert alias["symbol"] == "ITGB1" and alias["added"]
+        assert alias["rows"][0]["box"] and not alias["rows"][0]["dots"]
         found = post(gene="dll3", cohort="BLCA", action="add")
         assert found.status_code == 200, found.text
         assert found.headers["cache-control"] == "no-store"
@@ -521,3 +530,31 @@ def test_optional_pdf_genes(harness, monkeypatch):
         assert "Curator-added genes" in captured[0] and "Curator-added genes" not in captured[1]
         assert f"ITGB1 · {gene['tpm']} TPM" in captured[0]
         assert f"Percentile {gene['rows'][0]['percentile']} · z {gene['rows'][0]['z']}" in captured[0]
+
+
+def test_custom_ranking(harness):
+    with TestClient(harness.app) as client:
+        run = upload(client)
+        wait_for(client, run, "done")
+        root = f"{URL}/{run}"
+        original = client.get(root + "/report.svg").content
+        controls = client.post(root + "/genes", json={}, headers=SAME_ORIGIN).json()["controls"]
+        defaults = controls["defaults"]
+
+        def rank(settings, revision=0):
+            return client.post(root + "/ranking", headers=SAME_ORIGIN,
+                               json={"ranking": settings, "revision": revision})
+
+        for invalid in ({"outlier": -1}, {"lineage": 1}, {"low_z": 0},
+                        {"outlier_min_z": controls["cap"] + 1}, {"max_fixed": 999}):
+            assert rank(defaults | invalid).status_code == 422
+        custom = defaults | dict(outlier=0, lineage=1, actionability=0)
+        response = rank(custom)
+        assert response.status_code == 200, response.text
+        assert response.json()["comparison"]
+        assert rank(None).status_code == 409
+        assert b"Custom ranking" in client.get(root + "/report.svg?custom=true").content
+        assert client.get(root + "/report.pdf?custom=true").content.startswith(b"%PDF-")
+        assert client.get(root + "/report.svg").content == original
+        assert rank(None, 1).json()["preferences"]["ranking"] is None
+        assert client.get(root + "/report.pdf?custom=true").status_code == 409

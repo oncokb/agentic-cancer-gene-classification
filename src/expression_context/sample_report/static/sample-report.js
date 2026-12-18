@@ -130,15 +130,18 @@ if (typeof document !== "undefined" && document.getElementById("explorer")) {
       }
       if (cohort.options.length === 1) for (const code of data.cohorts) cohort.add(new Option(code, code));
       revision = data.preferences.revision;
+      if (data.controls && !byId("weights").children.length) rankingForm(data);
       const saved = byId("saved"), genes = data.preferences.genes;
       byId("appendix").hidden = !genes.length;
+      const customAppendix = byId("custom-appendix");
+      if (customAppendix) customAppendix.hidden = !genes.length;
       saved.textContent = genes.length ? "" : "No genes saved yet.";
       for (const name of genes) button(saved, name, () => { symbol.value = name; lookup(name); });
       output.replaceChildren();
       const g = data.gene;
       if (!g) return;
       add(output, "h3", g.symbol + (g.added ? " · Curator-added" : "") + " · " + g.tpm + " TPM");
-      add(output, "p", "ADC status · " + g.adc.replaceAll("_", " "));
+      add(output, "p", "ADC status · " + g.adc);
       const has = genes.includes(g.symbol);
       button(output, has ? "Remove from My genes" : "Add to My genes",
         () => lookup(g.symbol, has ? "remove" : "add"));
@@ -149,6 +152,82 @@ if (typeof document !== "undefined" && document.getElementById("explorer")) {
       }
     } catch {
       if (ticket === sequence) output.textContent = "Could not load genes. Try again.";
+    }
+  }
+  function rankingForm({controls, preferences}) {
+    const form = byId("weights"), results = byId("rank-results"), status = byId("rank-status");
+    const fields = {};
+    const names = {outlier:"Outlier weight", actionability:"Actionability weight",
+      lineage:"Lineage weight", outlier_min_z:"Minimum outlier z", low_z:"Low expression z (< 0)"};
+    const values = preferences.ranking || controls.defaults;
+    for (const [key, name] of Object.entries(names)) {
+      const input = add(add(form, "label", name), "input", "");
+      input.type = "number";
+      input.required = true;
+      input.step = "any";
+      input.min = key === "low_z" ? -controls.cap : 0;
+      input.max = key === "low_z" ? 0 : key === "outlier_min_z" ? controls.cap : 1;
+      input.value = values[key];
+      fields[key] = input;
+    }
+    const submit = add(form, "button", "Preview custom ranking");
+    submit.className = "sr-button";
+    const reset = button(form, "Reset to default", () => save(null));
+    reset.type = "button";
+    async function save(ranking) {
+      submit.disabled = reset.disabled = true;
+      status.textContent = "Loading…";
+      results.replaceChildren();
+      try {
+        const response = await fetch(base + "/ranking", {method:"POST",
+          headers:{"Content-Type":"application/json"}, body:JSON.stringify({revision, ranking})});
+        const data = await response.json();
+        if (!response.ok) {
+          status.textContent = typeof data.detail === "string" ? data.detail : "Check ranking values.";
+          return;
+        }
+        revision = data.preferences.revision;
+        byId("ranking").querySelector("summary").textContent = ranking
+          ? "Saved custom ranking · Default report below" : "Ranking preview · Default report below";
+        if (!ranking) {
+          for (const key in fields) fields[key].value = controls.defaults[key];
+          status.textContent = "Default ranking restored.";
+          return;
+        }
+        status.textContent = "Custom ranking saved. A dash indicates a gene outside the selected list.";
+        for (const include of [false, true]) {
+          const link = add(results, "a", "Custom PDF" + (include ? " with My genes" : ""));
+          link.className = "sr-button";
+          link.href = base + "/report.pdf?custom=true" + (include ? "&include_genes=true" : "");
+          link.download = "";
+          if (include) {
+            link.id = "custom-appendix";
+            link.hidden = !data.preferences.genes.length;
+          }
+        }
+        const table = add(results, "table", "");
+        add(table, "caption", "Default and custom ranking");
+        const header = add(table, "tr", "");
+        for (const text of ["Gene","Default rank","Custom rank","Default S","Custom S","Custom reason","Custom flags"]) {
+          add(header, "th", text).scope = "col";
+        }
+        for (const row of data.comparison) {
+          const tr = add(table, "tr", "");
+          for (const value of row) add(tr, "td", value ?? "—");
+        }
+      } catch {
+        status.textContent = "Preview unavailable. Reload and try again.";
+      } finally {
+        submit.disabled = reset.disabled = false;
+      }
+    }
+    form.onsubmit = event => {
+      event.preventDefault();
+      save(Object.fromEntries(Object.entries(fields).map(([key, input]) => [key, input.valueAsNumber])));
+    };
+    if (preferences.ranking) {
+      byId("ranking").querySelector("summary").textContent = "Saved custom ranking · Default report below";
+      save(preferences.ranking);
     }
   }
   byId("lookup").onsubmit = event => { event.preventDefault(); lookup(symbol.value); };

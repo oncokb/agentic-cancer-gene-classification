@@ -152,3 +152,8 @@
 .sr-map label { display: flex; gap: 4px; align-items: center; }
 .sr-map input { width: auto; }
 .sr-tools [hidden] { display: none; }
+#weights input { width: 9em; }
+#rank-results table { margin-top: 12px; border-collapse: collapse; font-size: 14px; }
+#rank-results td, #rank-results th { padding: 9px; text-align: left; border-bottom: 1px solid var(--line); }
+#rank-results td:nth-child(6) { min-width: 15em; }
+#rank-results th { background: #eff5f8; }
