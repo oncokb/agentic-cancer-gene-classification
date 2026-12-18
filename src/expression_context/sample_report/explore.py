@@ -2,10 +2,10 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from src.expression_context.sample_analysis.config import AnalysisConfig
-from src.expression_context.sample_analysis.engine import _Expression
+from src.expression_context.sample_analysis.engine import AnalysisFailed, _Expression
 from src.expression_context.sample_analysis.runner import _read_values
 from src.expression_context.sample_report import words
 from src.expression_context.sample_report.build import (
@@ -14,6 +14,7 @@ from src.expression_context.sample_report.build import (
 
 
 class Lookup(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     gene: str = Field(default="", max_length=128)
     cohort: str = Field(default="", max_length=128)
     action: Literal["lookup", "add", "remove"] = "lookup"
@@ -21,7 +22,8 @@ class Lookup(BaseModel):
 
 
 def expression(record, storage, context: _Context):
-    assert context.reference is not None
+    if context.reference is None:
+        raise AnalysisFailed("reference_unavailable", "Matching reference unavailable.")
     values = _read_values(storage.resolve(record.normalized_path), record.normalized_sha256)
     result = context.result
     config = AnalysisConfig.model_validate(result.config)
@@ -29,6 +31,8 @@ def expression(record, storage, context: _Context):
 
 
 def describe(context, values, compute, config, symbol, cohort=""):
+    if symbol not in values:
+        return dict(symbol=symbol, status="missing", rows=[])
     gene = compute(symbol)
     result = context.result
     target = next((c for c in result.candidates if c.symbol == symbol), None)
@@ -45,4 +49,4 @@ def describe(context, values, compute, config, symbol, cohort=""):
                          percentile=words.percentile(comparison), z=words.signed(comparison.z)))
     return dict(symbol=symbol, tpm=words.tpm(gene.tpm if gene.x is not None else values[symbol]),
                 x=gene.x, rows=rows, adc=words.TIERS[target.tier] if target else "No ADC listed",
-                added=not (target and target.section))
+                status=gene.status, in_report=bool(target and target.section))

@@ -496,7 +496,7 @@ def test_explore_and_save(harness, monkeypatch):
 
         monkeypatch.setattr(harness.app.state.expression_context_samples, "gene_mapper", mapper)
         alias = post(gene="cd29").json()["gene"]
-        assert alias["symbol"] == "ITGB1" and alias["added"]
+        assert alias["symbol"] == "ITGB1" and not alias["added"]
         assert alias["rows"][0]["box"] and not alias["rows"][0]["dots"]
         found = post(gene="dll3", cohort="BLCA", action="add")
         assert found.status_code == 200, found.text
@@ -507,6 +507,10 @@ def test_explore_and_save(harness, monkeypatch):
         assert post(gene="DLL3", action="remove").status_code == 409
         assert post(gene="DLL3", action="remove", revision=1).json()["preferences"]["genes"] == []
         assert post(gene="unknown").status_code == 404
+        assert post(gene="CD29", action="add", revision=2).json()["gene"]["added"]
+        assert post(gene="ITGB1").json()["gene"]["added"]
+        assert not post(gene="CD29", action="remove", revision=3).json()["gene"]["added"]
+        assert post(gene="CD29", unexpected="private").status_code == 422
         harness.user = OTHER
         assert post().status_code == 404
 
@@ -525,7 +529,13 @@ def test_optional_pdf_genes(harness, monkeypatch):
         root = f"{URL}/{run}"
         gene = client.post(root + "/genes", headers=SAME_ORIGIN,
                            json={"gene": "ITGB1", "action": "add"}).json()["gene"]
+        storage = harness.app.state.expression_context_samples.storage
+        prefs = storage.preferences(run)
+        prefs.genes.append("SYNTHETIC_ABSENT")
+        storage.save_preferences(run, prefs)
         assert client.get(root + "/report.pdf?include_genes=true").status_code == 200
+        assert "SYNTHETIC_ABSENT · not measured in sample" in captured[0]
+        assert "renormalized" in captured[0] and "uploaded TPM" in captured[0]
         assert client.get(root + "/report.pdf").status_code == 200
         assert "Curator-added genes" in captured[0] and "Curator-added genes" not in captured[1]
         assert f"ITGB1 · {gene['tpm']} TPM" in captured[0]
@@ -554,7 +564,61 @@ def test_custom_ranking(harness):
         assert response.json()["comparison"]
         assert rank(None).status_code == 409
         assert b"Custom ranking" in client.get(root + "/report.svg?custom=true").content
-        assert client.get(root + "/report.pdf?custom=true").content.startswith(b"%PDF-")
+        pdf = client.get(root + "/report.pdf?custom=true")
+        assert pdf.content.startswith(b"%PDF-")
+        assert pdf.headers["content-disposition"] == f'attachment; filename="rna-report-{run}-custom.pdf"'
         assert client.get(root + "/report.svg").content == original
         assert rank(None, 1).json()["preferences"]["ranking"] is None
         assert client.get(root + "/report.pdf?custom=true").status_code == 409
+
+
+@pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity"])
+def test_nonfinite_input_is_private(harness, literal):
+    with TestClient(harness.app) as client:
+        run = upload(client)
+        wait_for(client, run, "done")
+        for endpoint, template in (
+            ("ranking", '{"revision":0,"ranking":{"outlier":VALUE}}'),
+            ("genes", '{"gene":"private-gene","revision":VALUE}'),
+        ):
+            response = client.post(f"{URL}/{run}/{endpoint}", content=template.replace("VALUE", literal),
+                                   headers={**SAME_ORIGIN, "Content-Type": "application/json"})
+            assert response.status_code == 422
+            assert response.headers["cache-control"] == "no-store"
+            assert literal not in response.text and "private-gene" not in response.text
+            assert response.json()["detail"]
+            for error in response.json()["detail"]:
+                assert not {"input", "ctx", "url"}.intersection(error)
+
+
+def test_interactive_access(harness, monkeypatch):
+    with TestClient(harness.app) as client:
+        run = upload(client)
+        wait_for(client, run, "done")
+        root = f"{URL}/{run}"
+
+        def check(expected, *, cross_origin=False):
+            headers = {"Sec-Fetch-Site": "cross-site"} if cross_origin else SAME_ORIGIN
+            responses = [client.post(root + "/genes", json={}, headers=headers),
+                         client.post(root + "/ranking", json={"revision": 0, "ranking": None},
+                                     headers=headers)]
+            if not cross_origin:
+                responses.append(client.get(root + "/report.pdf?custom=true&include_genes=true"))
+            for response in responses:
+                assert response.status_code == expected, response.url
+                assert response.headers["cache-control"] == "no-store"
+
+        for user, status in ((None, 401), (VIEWER, 403), (OTHER, 404)):
+            harness.user = user
+            check(status)
+        harness.user = CURATOR
+        check(403, cross_origin=True)
+        with monkeypatch.context() as patch:
+            patch.setattr(acgc_settings, "auth_enabled", False)
+            check(403)
+        assert client.get(URL).json()["can_view_all"] is False
+        harness.user = ADMIN
+        assert client.get(URL).json()["can_view_all"] is True
+        harness.user = CURATOR
+        assert client.delete(root, headers=SAME_ORIGIN).status_code == 204
+        check(404)

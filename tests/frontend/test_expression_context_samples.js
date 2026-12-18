@@ -48,7 +48,7 @@ const SAMPLE_IDS = [
   "ec-tab-samples", "ec-samples", "ec-samples-form", "ec-samples-file", "ec-samples-sample-id",
   "ec-samples-cancer", "ec-samples-cancer-list", "ec-samples-assay", "ec-samples-notes",
   "ec-samples-gene-column", "ec-samples-value-column", "ec-samples-submit", "ec-samples-status", "ec-samples-error", "ec-samples-report",
-  "ec-samples-empty", "ec-samples-tbody", "ec-run-search", "ec-page-number", "ec-prev", "ec-next", "ec-all-runs",
+  "ec-samples-empty", "ec-samples-tbody", "ec-run-search", "ec-page-number", "ec-prev", "ec-next", "ec-all-runs", "ec-owner-filter",
 ];
 
 class FakeFormData {
@@ -422,14 +422,32 @@ async function testReportAndImpactOnOneRun() {
   check();
 }
 
+async function testHistoryCap() {
+  const routes = {[`GET ${TYPES}`]: response([])};
+  for (let offset = 0; offset < 1000; offset += 50) {
+    const url = LIST + (offset ? "&offset=" + offset : "");
+    const runs = Array.from({length:50}, (_, i) => ({
+      ...RUN, status:"done", run_id:Math.max(0,offset+i-1).toString(16).padStart(32,"0"),
+    }));
+    routes[`GET ${url}`] = response({runs, can_view_all:true});
+  }
+  const { panel, nodes, calls } = env(routes);
+  await panel.init();
+  assert.strictEqual(panel.state.runs.length, 999);
+  assert.strictEqual(calls.filter(c => c.url.startsWith(LIST)).length, 20);
+  assert.ok(nodes["ec-page-number"].text.includes("Showing first 999"));
+  assert.ok(!nodes["ec-owner-filter"].hidden);
+}
+
 async function testPrivateHistorySearch() {
   const { panel, nodes, calls } = env({
-    [`GET ${LIST}`]: response({runs:Array.from({length:50}, () => ({...RUN, sample_id:"SYN"}))}),
+    [`GET ${LIST}`]: response({runs:Array.from({length:50}, (_, i) => ({...RUN, run_id:i.toString(16).padStart(32,"0"), sample_id:"SYN"}))}),
     [`GET ${LIST}&offset=50`]: response({runs:[RUN]}),
     [`GET ${TYPES}`]: response([]),
   });
   await panel.init();
   const body = nodes["ec-samples-tbody"];
+  assert.ok(nodes["ec-owner-filter"].hidden);
   assert.strictEqual(body.children.length, 20);
   nodes["ec-next"].fire("click");
   nodes["ec-next"].fire("click");
@@ -452,7 +470,7 @@ async function testPrivateHistorySearch() {
     testUploadErrorsByStatus, testDeleteRefreshesAndRespectsConfirm, testApiValuesAreTextOnly,
     testPageSetModeSamplesHidesOtherModes, testHtmlHasEveryId, testDeleteRetryMessage,
     testColumnOverridesSent, testReportLinkReasonsAndRerun, testPrivateImpactForm,
-    testReportAndImpactOnOneRun, testPrivateHistorySearch,
+    testReportAndImpactOnOneRun, testPrivateHistorySearch, testHistoryCap,
   ];
   for (const test of tests) {
     await test();

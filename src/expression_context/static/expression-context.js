@@ -1449,7 +1449,7 @@
       "ec-samples-cancer", "ec-samples-cancer-list", "ec-samples-assay", "ec-samples-notes",
       "ec-samples-gene-column", "ec-samples-value-column",
       "ec-samples-submit", "ec-samples-status", "ec-samples-error", "ec-samples-report",
-      "ec-samples-empty", "ec-samples-tbody", "ec-run-search", "ec-prev", "ec-next", "ec-page-number", "ec-all-runs",
+      "ec-samples-empty", "ec-samples-tbody", "ec-run-search", "ec-prev", "ec-next", "ec-page-number", "ec-all-runs", "ec-owner-filter",
     ]) {
       el[id] = doc.getElementById(id);
     }
@@ -1656,7 +1656,8 @@
       const pages = Math.max(1, Math.ceil(matches.length / 20));
       current = Math.min(current, pages - 1);
       if (el["ec-page-number"]) {
-        el["ec-page-number"].textContent = `Page ${current + 1} of ${pages} · ${matches.length} runs`;
+        el["ec-page-number"].textContent = `Page ${current + 1} of ${pages} · ${matches.length} runs` +
+          (state.capped ? ` · Showing first ${state.runs.length} runs only` : "");
         el["ec-prev"].disabled = !current;
         el["ec-next"].disabled = current + 1 >= pages;
       }
@@ -1730,16 +1731,23 @@
     async function loadRuns() {
       const ticket = ++generation;
       const scope = el["ec-all-runs"]?.value === "all" ? "&all=true" : "";
-      const runs = [];
-      while (true) {
-        const offset = runs.length ? "&offset=" + runs.length : "";
+      const runs = new Map();
+      const cap = 1000;
+      let fetched = 0;
+      while (fetched < cap) {
+        const offset = fetched ? "&offset=" + fetched : "";
         const { status, body } = await request(`${SAMPLES_API}?limit=50${scope}${offset}`);
         if (ticket !== generation || status !== 200 || !Array.isArray(body?.runs)) return status;
-        runs.push(...body.runs);
+        show(el["ec-owner-filter"], body.can_view_all === true);
+        for (const run of body.runs) {
+          if (!runs.has(run.run_id)) runs.set(run.run_id, run);
+        }
+        fetched += body.runs.length;
         if (body.runs.length < 50) break;
       }
       state.available = true;
-      state.runs = runs;
+      state.capped = fetched >= cap;
+      state.runs = [...runs.values()];
       renderRuns();
       return 200;
     }

@@ -202,12 +202,13 @@ async def download_report(
         logger.error("Could not convert the report of sample run %s to %s", run_id, kind)
         raise _refuse(503, Reason("conversion_failed", str(exc))) from exc
     await _authorized(run_id, user, service)  # deleted meanwhile -> 404
-    return Response(content, media_type=MEDIA_TYPES[kind], headers=_file_headers(run_id, kind))
+    return Response(content, media_type=MEDIA_TYPES[kind], headers=_file_headers(run_id, kind, custom))
 
 
-def _file_headers(run_id: str, kind: str) -> Dict[str, str]:
+def _file_headers(run_id: str, kind: str, custom: bool = False) -> Dict[str, str]:
+    suffix = "-custom" if custom else ""
     return {
-        "Content-Disposition": f'attachment; filename="rna-report-{run_id}.{kind}"',
+        "Content-Disposition": f'attachment; filename="rna-report-{run_id}{suffix}.{kind}"',
         "Cache-Control": NO_STORE,
         "X-Content-Type-Options": "nosniff",
         "Content-Security-Policy": (f"default-src 'none'; style-src {stylesheet_csp_hash()}; "
@@ -245,7 +246,8 @@ async def genes(
         async with limiter.slot():
             context = await _context(record, runner)
             prefs = await asyncio.to_thread(service.storage.preferences, run_id)
-            assert context.reference is not None
+            if context.reference is None:
+                raise _refused(409, "Matching reference unavailable.")
             cohorts = context.reference.cohorts
             detail = None
             if lookup.gene.strip():
@@ -271,6 +273,7 @@ async def genes(
                     if lookup.action == "remove" and symbol in prefs.genes:
                         prefs.genes.remove(symbol)
                     prefs = await asyncio.to_thread(service.storage.save_preferences, run_id, prefs)
+                detail = {**detail, "added": symbol in prefs.genes and not detail["in_report"]}
     except RevisionConflict:
         raise _refused(409, "Preferences changed. Reload this page.") from None
     except FileNotFoundError:

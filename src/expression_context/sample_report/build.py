@@ -1033,11 +1033,15 @@ SECTIONS = (_header, _tiles, _summary, _placement, _genes, _lineage, _table, _me
 def _appendix(svg: Svg, y: float, extras: Sequence[dict]) -> float:
     y = _heading(svg, y, "Appendix", "Curator-added genes",
                  "Saved separately by the curator. These selections do not affect target ranking. "
-                 "Diamonds mark this sample on a logarithmic TPM scale.")
+                 "Diamonds mark this sample on a logarithmic TPM scale. TPM is renormalized over "
+                 "reference genes unless marked as uploaded TPM.")
     for gene in extras:
-        title = f"{gene['symbol']} · {gene['tpm']} TPM · {gene['adc']}"
-        if not gene["rows"]:
-            title += " · Uploaded TPM only (outside reference)"
+        if gene["status"] == "missing":
+            title = f"{gene['symbol']} · not measured in sample"
+        else:
+            title = f"{gene['symbol']} · {gene['tpm']} TPM · {gene['adc']}"
+            if gene["status"] == "not_in_reference":
+                title += " · Uploaded TPM only (outside reference)"
         text, size = fit(title, CONTENT - 30, 15, "semibold")
         svg.text(MARGIN + 10, y + 20, text, size, style="semibold")
         y += 38

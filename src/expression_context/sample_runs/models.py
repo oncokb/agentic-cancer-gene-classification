@@ -124,4 +124,5 @@ class SampleRunDetail(SampleRunSummary):
 
 
 class SampleRunList(BaseModel):
+    can_view_all: bool = False
     runs: List[SampleRunSummary]
