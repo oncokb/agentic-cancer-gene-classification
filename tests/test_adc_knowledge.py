@@ -1,4 +1,5 @@
 import hashlib
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -8,6 +9,7 @@ import pytest
 from scripts.convert_rna_adc_knowledge import (
     DATA, OUTPUT, PROGRAMS, WORKBOOK, convert, hgnc_symbols, parse_markers,
 )
+from src.expression_context import adc_knowledge
 from src.expression_context.adc_knowledge import (
     Actionability,
     _tier,
@@ -70,11 +72,47 @@ def test_snapshot_and_lookup():
     assert "See pan-B row" in gcb.notes
 
 
+@pytest.fixture
+def fixed_target_file(tmp_path, monkeypatch):
+    approved = adc_knowledge._DATA / "hgnc_approved_symbols.txt"
+    (tmp_path / approved.name).write_bytes(approved.read_bytes())
+    knowledge = load_knowledge()
+    monkeypatch.setattr(adc_knowledge, "load_knowledge", lambda: knowledge)
+    monkeypatch.setattr(adc_knowledge, "_DATA", tmp_path)
+    adc_knowledge._fixed_target_overrides.cache_clear()
+    yield tmp_path / "fixed_targets.v2.json"
+    adc_knowledge._fixed_target_overrides.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "contents, error, message",
+    [
+        ('{"bladder":{"INVALID_GENE":"reason"}}', ValueError, "Invalid fixed target"),
+        ('{"unknown":{"NECTIN4":"reason"}}', ValueError, "Unknown cancer ID"),
+        ('{"bladder":{"NECTIN4":" "}}', ValueError, "Invalid fixed target"),
+        ('{"bladder":', json.JSONDecodeError, "Expecting value"),
+        (None, FileNotFoundError, "fixed_targets.v2.json"),
+        ('{"bladder":{},"bladder":{}}', ValueError, "Duplicate JSON key"),
+        ('{"bladder":{"NECTIN4":"one","NECTIN4":"two"}}', ValueError, "Duplicate JSON key"),
+        (json.dumps({"bladder": dict.fromkeys(
+            ("NECTIN4", "TACSTD2", "ERBB2", "ERBB3", "EGFR", "CD274", "DLL3"), "reason",
+        )}), ValueError, "exceed max_fixed"),
+    ],
+)
+def test_invalid_fixed_target_file_is_rejected(fixed_target_file, contents, error, message):
+    if contents is not None:
+        fixed_target_file.write_text(contents)
+    with pytest.raises(error, match=message):
+        adc_knowledge.fixed_target_rationale("bladder", "NECTIN4")
+
+
 def test_bladder_targets_and_lineage():
     panel = adc_targets("Bladder")
     assert panel is adc_targets("BLCA")
-    assert {item.symbol for item in panel.fixed_targets} == {"NECTIN4", "TACSTD2"}
-    assert panel.pan_targets == panel.fixed_targets
+    assert {item.symbol for item in panel.pan_targets} == {"NECTIN4", "TACSTD2"}
+    assert {item.symbol for item in panel.fixed_targets} == {
+        "NECTIN4", "TACSTD2", "ERBB2", "ERBB3", "EGFR", "CD274",
+    }
     fixed = {item.symbol: item for item in panel.fixed_targets}
     assert fixed["NECTIN4"].tier == Actionability.APPROVED_THIS_CANCER
     assert fixed["TACSTD2"].tier == Actionability.APPROVED_OTHER

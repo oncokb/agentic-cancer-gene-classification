@@ -79,10 +79,11 @@ def score_group(cancer: CancerType, group: LineageGroup,
             signed[key] = z if key[1] == "high" else -z
     n_measured = len(signed)
     cap = config.marker_z_cap
+    capped = {key: max(-cap, min(cap, z)) for key, z in signed.items()}
     markers = [
         MarkerContribution(
             symbol=key[0], direction=key[1], status=genes[key].status, z=z_of(genes[key]),
-            contribution=(max(-cap, min(cap, signed[key])) / n_measured if key in signed else None),
+            contribution=(capped[key] / n_measured if key in capped else None),
             provenance=provenance,
         )
         for key, provenance in sources.items()
@@ -150,7 +151,7 @@ def call_lineage(cancer: Optional[CancerType], expression: Callable[[str], GeneE
         call_subtypes=top.subtypes if called else [],
         top_group=top.name,
         runner_up=second.name if second else None,
-        runner_up_credited=called and second is not None and second.score > 0,
+        runner_up_credited=called and second is not None and second.score >= threshold,
         margin=margin,
         near_threshold=any(group.near_threshold for group in ranked),
         **common,
