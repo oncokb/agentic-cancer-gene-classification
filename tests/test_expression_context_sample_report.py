@@ -932,3 +932,17 @@ def test_a_worker_that_starts_after_its_app_ended_exits(tmp_path):
         if read_open:
             os.close(read)
         os.close(write)
+
+
+def test_interactive_cells_match_export():
+    import json
+
+    report = draw("concordant")
+    table = tree(report).find(f".//{NS}g[@data-kind='targets']")
+    _, *rows = json.loads(table.get("data-values"))
+    printed = panel_text(report, "Top targets")
+    assert rows
+    for row in rows:
+        assert row[1].split(" · ")[0] in printed
+        assert all(value in printed for value in row[5:10])
+        assert row[-1].split(" · ")[0] in printed

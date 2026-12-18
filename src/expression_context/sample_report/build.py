@@ -8,6 +8,7 @@ Coordinates are SVG units (1224 wide, drawn as 8.5 inches in the PDF).
 
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -95,6 +96,7 @@ class _Row:
 class _Context:
     def __init__(self, result: AnalysisResult, sample: SampleInfo,
                  reference: Optional[Reference]) -> None:
+        self.custom = False
         self.result = result
         self.sample = sample
         matches = reference is not None and reference.bundle_id == result.versions.bundle_id
@@ -106,12 +108,16 @@ class _Context:
 
 
 def render_svg(result: AnalysisResult, sample: SampleInfo,
-               reference: Optional[Reference] = None) -> Report:
+               reference: Optional[Reference] = None, *, extras: Sequence[dict] = (),
+               custom: bool = False) -> Report:
     context = _Context(result, sample, reference)
+    context.custom = custom
     svg = Svg(WIDTH)
     y = 0.0
     for section in SECTIONS:
         y = section(svg, context, y)
+    if extras:
+        y = _appendix(svg, y, extras)
     document = svg.document(
         y, "RNA sample report",
         "Research use only. Placement among TCGA cohorts, lineage markers and ranked ADC targets "
@@ -169,7 +175,7 @@ def _header(svg: Svg, context: _Context, y: float) -> float:
              style="semibold", fill="#fff", anchor="middle")
     svg.text(MARGIN, 88, "RNA SEQUENCING · COMPARISON WITH TCGA TUMORS", 11, style="semibold",
              fill=KICKER)
-    svg.text(MARGIN, 124, "RNA sample report", 34, style="semibold")
+    svg.text(MARGIN, 124, "RNA sample report" + (" · Custom ranking" if context.custom else ""), 34, style="semibold")
     svg.text(MARGIN, 148, "Cohort placement, lineage markers and ranked ADC targets", 14, fill=SOFT)
     right = WIDTH - MARGIN
     svg.text(right, 88, "Sample ID", 11, fill=FAINT, anchor="end")
@@ -358,7 +364,7 @@ def _placement(svg: Svg, context: _Context, y: float) -> float:
                     if number == 0 else "The same map with the declared cohort highlighted")
         describe += (", this sample marked with a diamond." if position else
                      "; the sample could not be placed.")
-        with svg.panel(x, top, HALF, height, title, describe):
+        with svg.panel(x, top, HALF, height, title, describe, kind="map" if not number else "declared"):
             svg.rect(x, top, HALF, height, "#fff", stroke=BORDER, radius=4)
             text, font = fit(title, HALF - 28, 14, "semibold")
             svg.text(x + 14, top + 23, text, font, style="semibold")
@@ -376,8 +382,9 @@ def _placement(svg: Svg, context: _Context, y: float) -> float:
 
 
 def _cohort_map(svg: Svg, reference: Reference, chart: _Map, spot, taken: List[Box]) -> None:
-    for index, _ in enumerate(reference.cohorts):
-        svg.dots(chart.points[chart.labels == index], PALETTE[index % len(PALETTE)], 1.5, 0.75)
+    for index, code in enumerate(reference.cohorts):
+        svg.dots(chart.points[chart.labels == index], PALETTE[index % len(PALETTE)], 1.5, 0.75,
+                 label=f"{code} · {words.cohort_name(code)} (n = {reference.cohort_size([code]):,})")
     if spot is not None:
         _mark_sample(svg, spot, chart.limits, taken)
     for index, code in enumerate(reference.cohorts):
@@ -575,7 +582,11 @@ def _gene_card(svg: Svg, context: _Context, candidate: Candidate, rows: List[_Ro
     state = (f"{words.tpm(gene.tpm)} TPM, {words.percentile_phrase(candidate)}" if measured
              else words.ABSENT[gene.status])
     links = words.lineage_links(candidate, context.result)
-    with svg.panel(x, y, HALF, height, candidate.symbol, ". ".join([kicker, state, *links]) + "."):
+    hint = " · ".join(
+        f"{r.style.label}: percentile {words.percentile(r.comparison)}, z {words.signed(r.comparison.z)}"
+        for r in rows if r.comparison)
+    with svg.panel(x, y, HALF, height, candidate.symbol, ". ".join([kicker, state, *links]) + ".",
+                   kind="gene", data=hint):
         svg.rect(x, y, HALF, height, "#fff", stroke=BORDER, radius=4)
         svg.text(x + 14, y + 20, kicker.upper(), 10, style="semibold", fill=KICKER)
         right = x + HALF - 14
@@ -935,8 +946,10 @@ def _table(svg: Svg, context: _Context, y: float) -> float:
                    for cell, (column, w) in zip(_cells(context, candidate), columns, strict=True)]
         rows.append((wrapped, 14 + leading * max(len(cell) for cell in wrapped)))
     height = 28 + sum(h for _, h in rows)
+    cells = [[" · ".join(text for text, _ in cell) for cell in _cells(context, c)] for c in shown]
     with svg.panel(MARGIN, top, CONTENT, height, "Top targets",
-                   "Displayed genes with their scores, ADCs and the reason for listing them"):
+                   "Displayed genes with their scores, ADCs and the reason for listing them",
+                   kind="targets", data=json.dumps([[name for name, _ in columns], *cells])):
         svg.rect(MARGIN, top, CONTENT, 28, "#eef2f6")
         x = MARGIN
         for label, w in columns:
@@ -1014,3 +1027,36 @@ def _methods(svg: Svg, context: _Context, y: float) -> float:
 # section belongs between ``_table`` and ``_methods``: add its data to ``SampleInfo``
 # (or a new argument of ``render_svg``) and return ``y`` unchanged without any.
 SECTIONS = (_header, _tiles, _summary, _placement, _genes, _lineage, _table, _methods)
+
+
+
+def _appendix(svg: Svg, y: float, extras: Sequence[dict]) -> float:
+    y = _heading(svg, y, "Appendix", "Curator-added genes",
+                 "Saved separately by the curator. These selections do not affect target ranking. "
+                 "Diamonds mark this sample on a logarithmic TPM scale. TPM is renormalized over "
+                 "reference genes unless marked as uploaded TPM.")
+    for gene in extras:
+        if gene["status"] == "missing":
+            title = f"{gene['symbol']} · not measured in sample"
+        else:
+            title = f"{gene['symbol']} · {gene['tpm']} TPM · {gene['adc']}"
+            if gene["status"] == "not_in_reference":
+                title += " · Uploaded TPM only (outside reference)"
+        text, size = fit(title, CONTENT - 30, 15, "semibold")
+        svg.text(MARGIN + 10, y + 20, text, size, style="semibold")
+        y += 38
+        for row in gene["rows"]:
+            label = f"{row['label']} (n = {row['n']:,})"
+            text, size = fit(label, 245, 12)
+            svg.text(MARGIN + 10, y + 12, text, size)
+            scale, limit = _scale([*row["box"], *row["dots"], gene["x"]], MARGIN + 280, 540)
+            _axis(svg, scale, limit, y - 6, y + 20)
+            _strip(svg, _Row(_Style("", POOLED, POOLED_BOX), [], None, row["n"],
+                             row["box"], row["dots"]), scale, y + 7, 8)
+            svg.diamond(scale(gene["x"]), y + 7, 6, SAMPLE)
+            svg.text(WIDTH - MARGIN - 10, y + 12,
+                     f"Percentile {row['percentile']} · z {row['z']}", 12, anchor="end")
+            y += 44
+        svg.line(MARGIN, y, WIDTH - MARGIN, y, BORDER)
+        y += 12
+    return y + 20

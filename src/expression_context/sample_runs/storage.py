@@ -14,11 +14,14 @@ root and are re-checked against it on every read.
 from __future__ import annotations
 
 import errno
+import fcntl
 import gzip
 import hashlib
 import os
 import shutil
 from pathlib import Path
+
+from pydantic import BaseModel, Field
 
 from src.expression_context.sample_runs.models import RUN_ID_PATTERN
 
@@ -97,3 +100,36 @@ class SampleStorage:
 
     def exists(self, run_id: str) -> bool:
         return os.path.lexists(self._run_dir(run_id))
+
+    def preferences(self, run_id: str) -> ReportPreferences:
+        path = self.resolve(f"{self._run_dir(run_id).name}/report.json")
+        try:
+            return ReportPreferences.model_validate_json(path.read_bytes())
+        except FileNotFoundError:
+            if not path.parent.is_dir():
+                raise
+            return ReportPreferences()
+
+    def save_preferences(self, run_id: str, value: ReportPreferences) -> ReportPreferences:
+        directory = self._run_dir(run_id)
+        # Serialize read/check/replace across workers without creating a lock file.
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            if self.preferences(run_id).revision != value.revision:
+                raise RevisionConflict
+            updated = value.model_copy(update={"revision": value.revision + 1})
+            self._write(directory / "report.json", updated.model_dump_json().encode())
+            return updated
+        finally:
+            os.close(fd)
+
+
+class RevisionConflict(Exception):
+    pass
+
+
+class ReportPreferences(BaseModel):
+    revision: int = Field(default=0, ge=0)
+    genes: list[str] = Field(default_factory=list, max_length=100)
+    ranking: dict[str, float] | None = None

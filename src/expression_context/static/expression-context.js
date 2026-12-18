@@ -1449,7 +1449,7 @@
       "ec-samples-cancer", "ec-samples-cancer-list", "ec-samples-assay", "ec-samples-notes",
       "ec-samples-gene-column", "ec-samples-value-column",
       "ec-samples-submit", "ec-samples-status", "ec-samples-error", "ec-samples-report",
-      "ec-samples-empty", "ec-samples-tbody",
+      "ec-samples-empty", "ec-samples-tbody", "ec-run-search", "ec-prev", "ec-next", "ec-page-number", "ec-all-runs", "ec-owner-filter",
     ]) {
       el[id] = doc.getElementById(id);
     }
@@ -1650,8 +1650,19 @@
       const tbody = el["ec-samples-tbody"];
       if (!tbody) return;
       tbody.replaceChildren();
-      show(el["ec-samples-empty"], state.runs.length === 0);
-      for (const run of state.runs) {
+      const query = el["ec-run-search"]?.value.trim().toLowerCase() || "";
+      const matches = state.runs.filter(r => [r.sample_id, r.cancer_type_name, r.cancer_type_raw,
+        r.cancer_type_resolved].some(v => v?.toLowerCase().includes(query)));
+      const pages = Math.max(1, Math.ceil(matches.length / 20));
+      current = Math.min(current, pages - 1);
+      if (el["ec-page-number"]) {
+        el["ec-page-number"].textContent = `Page ${current + 1} of ${pages} · ${matches.length} runs` +
+          (state.capped ? ` · Showing first ${state.runs.length} runs only` : "");
+        el["ec-prev"].disabled = !current;
+        el["ec-next"].disabled = current + 1 >= pages;
+      }
+      show(el["ec-samples-empty"], !matches.length);
+      for (const run of matches.slice(current * 20, current * 20 + 20)) {
         const row = node("tr");
         row.appendChild(node("td", run.sample_id));
         row.appendChild(node("td", run.cancer_type_name ? `${run.cancer_type_resolved} — ${run.cancer_type_name}` : run.cancer_type_resolved));
@@ -1711,13 +1722,34 @@
       await loadRuns();
     }
 
+    let current = 0, generation = 0;
+    el["ec-prev"]?.addEventListener("click", () => { current--; renderRuns(); });
+    el["ec-next"]?.addEventListener("click", () => { current++; renderRuns(); });
+    el["ec-run-search"]?.addEventListener("input", () => { current = 0; renderRuns(); });
+    el["ec-all-runs"]?.addEventListener("change", () => { current = 0; return loadRuns(); });
+
     async function loadRuns() {
-      const { status, body } = await request(`${SAMPLES_API}?limit=50`);
-      if (status !== 200 || !body || !Array.isArray(body.runs)) return status;
+      const ticket = ++generation;
+      const scope = el["ec-all-runs"]?.value === "all" ? "&all=true" : "";
+      const runs = new Map();
+      const cap = 1000;
+      let fetched = 0;
+      while (fetched < cap) {
+        const offset = fetched ? "&offset=" + fetched : "";
+        const { status, body } = await request(`${SAMPLES_API}?limit=50${scope}${offset}`);
+        if (ticket !== generation || status !== 200 || !Array.isArray(body?.runs)) return status;
+        show(el["ec-owner-filter"], body.can_view_all === true);
+        for (const run of body.runs) {
+          if (!runs.has(run.run_id)) runs.set(run.run_id, run);
+        }
+        fetched += body.runs.length;
+        if (body.runs.length < 50) break;
+      }
       state.available = true;
-      state.runs = body.runs;
+      state.capped = fetched >= cap;
+      state.runs = [...runs.values()];
       renderRuns();
-      return status;
+      return 200;
     }
 
     async function loadCancerTypes() {

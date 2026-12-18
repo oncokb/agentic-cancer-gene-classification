@@ -226,8 +226,13 @@
         </form>
         <div class="api-keys-alert ec-state hidden" id="ec-samples-error" role="alert"></div>
         <div class="ec-samples-report hidden" id="ec-samples-report" aria-live="polite"></div>
-        <h3 class="ec-samples-heading">My samples</h3>
-        <p class="api-keys-empty hidden" id="ec-samples-empty" role="status">No samples uploaded yet.</p>
+        <h3 class="ec-samples-heading">My sample runs</h3>
+        <label>Search sample ID or cancer type <input type="search" autocomplete="off" id="ec-run-search"></label>
+        <button class="ec-button" id="ec-prev">Previous</button>
+        <span role="status" id="ec-page-number"></span>
+        <button class="ec-button" id="ec-next">Next</button>
+        <label id="ec-owner-filter" class="hidden">Owner <select id="ec-all-runs"><option value="mine">My runs</option><option value="all">All owners (admins only)</option></select></label>
+        <p class="api-keys-empty hidden" id="ec-samples-empty" role="status">No matching sample runs.</p>
         <div class="api-keys-table-wrap">
           <table class="api-keys-table ec-samples-table">
             <thead>

@@ -182,11 +182,12 @@ class Svg:
                            f'stroke-width="{num(stroke_width)}" fill="none"{extra}/>')
 
     def dots(self, points: Iterable[Tuple[float, float]], fill: str, radius: float,
-             opacity: float = 1) -> None:
+             opacity: float = 1, label: str = "") -> None:
         """Round dots as one path: thousands of them stay small and quick to draw."""
         d = "".join(f"M{num(x)} {num(y)}h0" for x, y in points)
         if d:
-            self._parts.append(f'<path d="{d}" stroke="{fill}" stroke-width="{num(2 * radius)}" '
+            hint = f" data-cohort={quoteattr(label)}" if label else ""
+            self._parts.append(f'<path{hint} d="{d}" stroke="{fill}" stroke-width="{num(2 * radius)}" '
                                f'stroke-linecap="round" stroke-opacity="{opacity:g}" fill="none"/>')
 
     def crosses(self, points: Iterable[Tuple[float, float]], stroke: str, radius: float) -> None:
@@ -205,14 +206,14 @@ class Svg:
 
     @contextmanager
     def panel(self, x: float, y: float, w: float, h: float, title: str,
-              description: str) -> Iterator[None]:
+              description: str, *, kind: str = "", data: str = "") -> Iterator[None]:
         """A titled group. ``data-box`` is its extent: nothing in it may go outside
         (the tests check that)."""
         self._ids += 1
         name = f"panel-{self._ids}"
         box = " ".join(num(v) for v in (x, y, w, h))
         self._parts.append(
-            f'<g role="group" aria-labelledby="{name}-title {name}-desc" data-box={quoteattr(box)}>'
+            f'<g data-kind={quoteattr(kind)} data-values={quoteattr(data)} role="group" aria-labelledby="{name}-title {name}-desc" data-box={quoteattr(box)}>'
             f'<title id="{name}-title">{escape(title)}</title>'
             f'<desc id="{name}-desc">{escape(description)}</desc>')
         yield

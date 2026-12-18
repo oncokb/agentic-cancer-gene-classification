@@ -311,8 +311,8 @@ class SampleRunService:
             return None
         return record
 
-    async def list(self, owner: Optional[str], limit: int) -> List[SampleRunRecord]:
-        return await self.store.list(owner, limit=limit)
+    async def list(self, owner: Optional[str], limit: int, offset: int = 0) -> List[SampleRunRecord]:
+        return await self.store.list(owner, limit=limit, offset=offset)
 
     async def delete(self, run_id: str) -> bool:
         """Mark the run pending deletion, remove its files, and delete the row

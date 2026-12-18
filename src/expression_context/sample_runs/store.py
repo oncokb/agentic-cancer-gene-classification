@@ -126,7 +126,7 @@ class SampleRunStore(Protocol):
     async def get(self, run_id: str) -> Optional[SampleRunRecord]:
         """The run, including one pending deletion."""
 
-    async def list(self, owner: Optional[str], limit: int = 50) -> List[SampleRunRecord]:
+    async def list(self, owner: Optional[str], limit: int = 50, offset: int = 0) -> List[SampleRunRecord]:
         """Newest first; runs pending deletion are left out."""
 
     async def delete(self, run_id: str) -> bool: ...
@@ -166,13 +166,13 @@ class InMemorySampleRunStore:
         record = self.runs.get(run_id)
         return replace(record) if record else None
 
-    async def list(self, owner: Optional[str], limit: int = 50) -> List[SampleRunRecord]:
+    async def list(self, owner: Optional[str], limit: int = 50, offset: int = 0) -> List[SampleRunRecord]:
         runs = [
             r for r in self.runs.values()
             if (owner is None or r.owner == owner) and not r.pending_deletion
         ]
         runs.sort(key=_sort_key, reverse=True)
-        return [replace(r) for r in runs[: max(1, int(limit))]]
+        return [replace(r) for r in runs[offset: offset + max(1, int(limit))]]
 
     async def delete(self, run_id: str) -> bool:
         return self.runs.pop(run_id, None) is not None
@@ -290,7 +290,7 @@ class MySQLSampleRunStore:
         )
         return self._row(rows[0]) if rows else None
 
-    async def list(self, owner: Optional[str], limit: int = 50) -> List[SampleRunRecord]:
+    async def list(self, owner: Optional[str], limit: int = 50, offset: int = 0) -> List[SampleRunRecord]:
         where = "WHERE deletion_requested_at IS NULL "
         params: List[Any] = []
         if owner is not None:
@@ -299,8 +299,8 @@ class MySQLSampleRunStore:
         params.append(max(1, int(limit)))
         rows = await self._fetch(
             f"SELECT {_COLUMNS} FROM {SAMPLE_RUNS_TABLE} {where}"
-            "ORDER BY created_at DESC, id DESC LIMIT %s",
-            tuple(params),
+            "ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s",
+            (*params, offset),
         )
         return [self._row(row) for row in rows]
 
